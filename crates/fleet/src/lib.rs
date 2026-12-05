@@ -1,10 +1,12 @@
 //! Fleet Planner: mining fleet output from fits, skills and pilots.
 //!
-//! Stage 2 of 0.9.0: the Fits screen (library, EFT paste, building a fit, roles). The fleet board and
-//! Clear a site come next; their tabs say so for now.
+//! 0.9.0, being built: the Fits screen (library, EFT paste, building a fit, roles) and the fleet board.
+//! Clear a site comes next; its tab says so for now.
 
+mod board;
 pub mod eft;
 pub mod fits;
+pub mod fleets;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,6 +21,7 @@ use tetherworks_core::tool::{Icon, Summary, Tone, Tool};
 use tetherworks_core::widgets::*;
 
 use fits::{FITS_FILE, Role, SavedFit};
+use fleets::{FLEETS_FILE, Fleet, FleetResult, PilotRef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
@@ -96,18 +99,35 @@ pub struct FleetTool {
     confirm_delete: Option<u64>,
     changed: bool,
     settings_dirty: bool,
+    /// Bumped whenever a fit changes, so fleets work out again.
+    fits_gen: u64,
+    // Fleets tab
+    fleets: Vec<Fleet>,
+    fleet_sel: Option<u64>,
+    ship_sel: Option<u64>,
+    /// Board pan per fleet (not saved: a fleet opens centred).
+    pans: HashMap<u64, egui::Vec2>,
+    drag: Option<board::Drag>,
+    pick: Option<PilotRef>,
+    work_open: bool,
+    editing: Option<board::Editing>,
+    cache: Option<(String, FleetResult)>,
+    target_search: String,
+    confirm_delete_fleet: Option<u64>,
+    fleets_changed: bool,
 }
 
 /// Matches shown at once in the item picker; typing narrows it down.
 const PICK_LIMIT: usize = 200;
 const LIBRARY_W: f32 = 300.0;
 
-fn role_colour(r: Role) -> Color32 {
+/// Role colours, as on the fleet board (shape tells roles apart too).
+pub(crate) fn role_colour(r: Role) -> Color32 {
     match r {
         Role::Booster => GOLD,
-        Role::Miner => GOLD_PALE,
-        Role::Hauler => SUCCESS,
-        Role::Guard => ATTENTION,
+        Role::Miner => TEXT,
+        Role::Hauler => Color32::from_rgb(0x9f, 0xb4, 0xc7),
+        Role::Guard => Color32::from_rgb(0xb7, 0xa9, 0xd6),
     }
 }
 
@@ -117,6 +137,8 @@ impl FleetTool {
         // fits are the user's work: an unreadable file is set aside, never overwritten
         let fits: Vec<SavedFit> = load_or_set_aside(&dir.join(FITS_FILE)).unwrap_or_default();
         let next_id = fits.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        let fleets: Vec<Fleet> = load_or_set_aside(&dir.join(FLEETS_FILE)).unwrap_or_default();
+        let fleet_sel = sh.settings.get::<u64>("fleet_fleet").filter(|id| fleets.iter().any(|f| f.id == *id)).or_else(|| fleets.first().map(|f| f.id));
         let sel = sh.settings.get::<u64>("fleet_fit").filter(|id| fits.iter().any(|f| f.id == *id)).or_else(|| fits.first().map(|f| f.id));
         Self {
             dir,
@@ -131,6 +153,25 @@ impl FleetTool {
             confirm_delete: None,
             changed: false,
             settings_dirty: false,
+            fits_gen: 0,
+            fleets,
+            fleet_sel,
+            ship_sel: None,
+            pans: HashMap::new(),
+            drag: None,
+            pick: None,
+            work_open: sh.settings.get::<bool>("fleet_working").unwrap_or(false),
+            editing: None,
+            cache: None,
+            target_search: String::new(),
+            confirm_delete_fleet: None,
+            fleets_changed: false,
+        }
+    }
+
+    fn save_fleets(&self) {
+        if let Ok(json) = serde_json::to_vec_pretty(&self.fleets) {
+            let _ = atomic_write(&self.dir.join(FLEETS_FILE), &json);
         }
     }
 
@@ -188,7 +229,11 @@ impl FleetTool {
         ui.painter().line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, BORDER));
         let mut x = row.left();
         for t in Tab::ALL {
-            let count = (t == Tab::Fits).then_some(self.fits.len());
+            let count = match t {
+                Tab::Fits => Some(self.fits.len()),
+                Tab::Fleets => Some(self.fleets.len()),
+                Tab::Clear => None,
+            };
             let name = ui.painter().layout_no_wrap(t.label().to_string(), font_bold(14.5), TEXT);
             let n = count.map(|c| ui.painter().layout_no_wrap(c.to_string(), font(12.5), MUTED));
             let w = 32.0 + name.size().x + n.as_ref().map_or(0.0, |n| n.size().x + 7.0);
@@ -839,14 +884,19 @@ impl Tool for FleetTool {
                 self.tabs(ui);
                 match self.tab {
                     Tab::Fits => self.fits_tab(ui, &d),
-                    Tab::Fleets => self.coming(ui, "The fleet board is next", "Drag pilots onto the board and give each a fit to see the fleet's output."),
-                    Tab::Clear => self.coming(ui, "Clear a site comes after the fleet board", "Paste a survey scan to see how long a fleet takes to clear it."),
+                    Tab::Fleets => self.fleets_tab(ui, sh, &d),
+                    Tab::Clear => self.coming(ui, "Clear a site comes next", "Paste a survey scan to see how long a fleet takes to clear it."),
                 }
             });
         if self.changed {
             self.changed = false;
             self.facts.clear();
+            self.fits_gen += 1;
             self.save_fits();
+        }
+        if self.fleets_changed {
+            self.fleets_changed = false;
+            self.save_fleets();
         }
     }
 
@@ -861,7 +911,14 @@ impl Tool for FleetTool {
 
     fn summary(&self, _sh: &Shared) -> Summary {
         let n = self.fits.len();
-        Summary { dial: None, lines: vec![vec![(n.to_string(), Tone::Bold), (if n == 1 { " fit".into() } else { " fits".into() }, Tone::Muted)]] }
+        let f = self.fleets.len();
+        Summary {
+            dial: None,
+            lines: vec![
+                vec![(f.to_string(), Tone::Bold), (if f == 1 { " fleet".into() } else { " fleets".into() }, Tone::Muted)],
+                vec![(n.to_string(), Tone::Bold), (if n == 1 { " fit".into() } else { " fits".into() }, Tone::Muted)],
+            ],
+        }
     }
 
     fn modal_open(&self) -> bool {
@@ -870,6 +927,10 @@ impl Tool for FleetTool {
 
     fn store_settings(&self, s: &mut Settings) {
         s.set("fleet_tab", self.tab.key());
+        s.set("fleet_working", self.work_open);
+        if let Some(id) = self.fleet_sel {
+            s.set("fleet_fleet", id);
+        }
         if let Some(id) = self.sel {
             s.set("fleet_fit", id);
         }
@@ -881,6 +942,7 @@ impl Tool for FleetTool {
 
     fn save(&mut self) {
         self.save_fits();
+        self.save_fleets();
     }
 
     fn dialogs(&mut self, ctx: &egui::Context, sh: &mut Shared) {
@@ -893,6 +955,7 @@ impl Tool for FleetTool {
             if self.changed {
                 self.changed = false;
                 self.facts.clear();
+                self.fits_gen += 1;
                 self.save_fits();
             }
         }
@@ -910,6 +973,56 @@ mod tests {
             assert_eq!(Tab::from_key(t.key()), Some(t));
         }
         assert_eq!(Tab::from_key("pilots"), None);
+    }
+
+    /// Runs the tool for real, headless: placing a pilot by clicking the board used to crash (the
+    /// card and edge arrows read last frame's numbers, one ship short).
+    #[test]
+    fn placing_a_pilot_on_the_board() {
+        if cfg!(target_os = "macos") {
+            return; // the data folder there follows HOME, which other tests share
+        }
+        let dir = std::env::temp_dir().join(format!("tw-fleet-board-{}", std::process::id()));
+        let folder = dir.join("Tetherworks");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/dogma_fixture.json"), folder.join("dogma.json")).unwrap();
+        // SAFETY: no other test in this crate reads these
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &dir);
+            std::env::set_var("APPDATA", &dir);
+        }
+        let ctx = egui::Context::default();
+        tetherworks_core::theme::install(&ctx);
+        let mut sh = Shared::new(ctx.clone());
+        assert!(!sh.dogma.is_empty(), "the fixture loaded as game data");
+        let mut tool = FleetTool::new(&sh);
+        let d = data();
+        let r = eft::read(&d, PORPOISE).unwrap();
+        tool.fits.push(SavedFit { id: 1, name: r.name, fit: r.fit, cargo: r.cargo, role: None });
+        tool.tab = Tab::Fleets;
+        tool.new_fleet();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let at = egui::pos2(700.0, 600.0);
+        let frame = |events: Vec<egui::Event>, tool: &mut FleetTool, sh: &mut Shared| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| tool.ui(ui, sh));
+        };
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![], &mut tool, &mut sh);
+        frame(vec![egui::Event::PointerMoved(at)], &mut tool, &mut sh);
+        for n in 0..3 {
+            tool.pick = Some(PilotRef::AllV);
+            frame(vec![button(true)], &mut tool, &mut sh);
+            frame(vec![button(false)], &mut tool, &mut sh);
+            frame(vec![], &mut tool, &mut sh);
+            assert_eq!(tool.fleets[0].ships.len(), n + 1, "placed by clicking the board");
+            assert_eq!(tool.ship_sel, tool.fleets[0].ships.last().map(|s| s.id), "its card opens");
+        }
+        // give one a fit and work it out
+        tool.fleets[0].ships[0].fit = Some(1);
+        tool.fleets_changed = true;
+        frame(vec![], &mut tool, &mut sh);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

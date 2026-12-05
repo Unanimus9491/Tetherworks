@@ -1403,10 +1403,11 @@ mod tests {
             "Complex Asteroid Mining Crystal Type A I",
             "Miasmos",
             "Orca",
+            "Celadon Mykoserocin",
         ];
         let mut keep: HashSet<u32> = names.iter().map(|n| full.type_by_name(n).unwrap_or_else(|| panic!("{n}"))).collect();
         keep.extend(full.skills());
-        for raw in [full.type_by_name("Veldspar").unwrap(), full.type_by_name("Blue Ice").unwrap()] {
+        for raw in ["Veldspar", "Blue Ice", "Celadon Mykoserocin"].map(|n| full.type_by_name(n).unwrap()) {
             keep.insert(full.compressed[&raw]);
         }
         let mut d = DogmaData { attrs: full.attrs.clone(), buffs: full.buffs.clone(), categories: full.categories.clone(), groups: full.groups.clone(), ..Default::default() };
@@ -1424,10 +1425,10 @@ mod tests {
                 d.volumes.insert(*c, full.volumes[c]);
             }
         }
-        let list_attr = full.attr("specializationAsteroidTypeList").unwrap();
+        let list_attrs = [full.attr("specializationAsteroidTypeList").unwrap(), full.attr("compressibleItemsTypeList").unwrap()];
         for t in d.types.values() {
             for (a, v) in &t.attrs {
-                if *a == list_attr {
+                if list_attrs.contains(a) {
                     let mut l = full.type_lists[&(*v as u32)].clone();
                     l.types.retain(|x| keep.contains(x));
                     d.type_lists.insert(*v as u32, l);

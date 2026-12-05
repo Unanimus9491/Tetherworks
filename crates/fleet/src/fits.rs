@@ -1,7 +1,7 @@
 //! The fit library: saved fits, what role each plays on the fleet board, and the holds a hauler has.
 
 use serde::{Deserialize, Serialize};
-use tetherworks_core::dogma::{Calc, DogmaData, Fit, MINING_ATTRS};
+use tetherworks_core::dogma::{Calc, DogmaData, Fit, MINING_ATTRS, Pilot};
 
 pub const FITS_FILE: &str = "fleet_fits.json";
 
@@ -90,7 +90,12 @@ pub fn is_mining_burst(d: &DogmaData, type_id: u32) -> bool {
 
 /// A ship's holds that a hauler can fill, with an all-V pilot: (label, m³), largest kind first.
 pub fn holds(d: &DogmaData, fit: &Fit) -> Vec<(&'static str, f64)> {
-    let c = Calc::new(d, fit, &d.pilot_all(5), &[]);
+    holds_for(d, fit, &d.pilot_all(5))
+}
+
+/// A ship's holds with a given pilot: (label, m³), largest kind first.
+pub fn holds_for(d: &DogmaData, fit: &Fit, pilot: &Pilot) -> Vec<(&'static str, f64)> {
+    let c = Calc::new(d, fit, pilot, &[]);
     [("Fleet hangar", "fleetHangarCapacity"), ("Ore hold", "generalMiningHoldCapacity"), ("Cargo hold", "capacity")]
         .into_iter()
         .filter(|(_, a)| d.attr(a).is_some())
