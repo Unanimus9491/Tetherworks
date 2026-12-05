@@ -221,11 +221,21 @@ impl TetherworksApp {
                     }
                     Err(e) => format!("\n\n{e}"),
                 };
+                // mining dogma (Fleet Planner): same rule
+                let dogma_note = match tetherworks_core::dogma::check_new(&dataset.dogma, &tetherworks_core::dogma::DogmaData::load(&self.sh.dir)) {
+                    Ok(()) => {
+                        if let Ok(json) = serde_json::to_vec(&dataset.dogma) {
+                            let _ = data::atomic_write(&self.sh.dir.join(tetherworks_core::dogma::DOGMA_FILE), &json);
+                        }
+                        String::new()
+                    }
+                    Err(e) => format!("\n\n{e}"),
+                };
                 let n = dataset.entries.len();
                 self.sh.entries = Arc::new(data::load_entries(&path).unwrap_or(dataset.entries));
                 self.sh.recipes = Arc::new(dataset.recipes);
                 self.sh.bump();
-                self.dialog = Dialog::Message { title: "Game data updated".into(), body: format!("Loaded {n} blueprints.{pi_note}{map_note}") };
+                self.dialog = Dialog::Message { title: "Game data updated".into(), body: format!("Loaded {n} blueprints.{pi_note}{map_note}{dogma_note}") };
             }
             Err(e) => {
                 self.dialog = Dialog::Message {

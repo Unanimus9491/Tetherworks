@@ -426,6 +426,8 @@ pub struct Dataset {
     pub pi: crate::pi::PiData,
     /// K-space systems and their planets (`map.json`, PI Locations); empty if the SDE has no map files.
     pub map: crate::map::Map,
+    /// Mining dogma for the Fleet Planner (`dogma.json`); empty if the SDE has no dogma files.
+    pub dogma: crate::dogma::DogmaData,
 }
 
 /// A skill from the game data, so tools look skills up by name instead of hard-coding IDs.
@@ -648,6 +650,32 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
         crate::map::build(systems, planets, &regions, &constellations, |id| types.get(&id).map(|t| t.name.clone()))
     };
 
+    // Mining dogma (Fleet Planner): attributes, effects, burst effects, type lists and compression,
+    // trimmed to what can change a mining number. Optional: without the files it stays empty.
+    let dogma = {
+        let mut b = crate::dogma::Builder::default();
+        for (&id, t) in &types {
+            let cat = t.group_id.and_then(|g| groups.get(&g)).and_then(|(_, c)| *c).unwrap_or(0);
+            b.types.insert(id, (t.name.clone(), t.group_id.unwrap_or(0), cat, t.published, t.volume));
+        }
+        b.categories = categories.clone();
+        let mut any = false;
+        for (file, read) in [
+            ("dogmaAttributes.jsonl", crate::dogma::Builder::attr_line as fn(&mut crate::dogma::Builder, &str)),
+            ("dogmaEffects.jsonl", crate::dogma::Builder::effect_line),
+            ("typeDogma.jsonl", crate::dogma::Builder::type_dogma_line),
+            ("dbuffCollections.jsonl", crate::dogma::Builder::buff_line),
+            ("typeLists.jsonl", crate::dogma::Builder::type_list_line),
+            ("compressibleTypes.jsonl", crate::dogma::Builder::compressible_line),
+        ] {
+            if let Ok(f) = open_jsonl(&mut zip, file) {
+                any = true;
+                for_each_line(f, |l| read(&mut b, l)).map_err(io)?;
+            }
+        }
+        if any { b.finish() } else { crate::dogma::DogmaData::default() }
+    };
+
     report(p, "Reading blueprints…", 3, 5);
     let mut out = Vec::new();
     let mut recipes: Vec<Recipe> = Vec::new();
@@ -720,7 +748,7 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
     report(p, "Done", 5, 5);
     out.sort_by_key(|e| e.name.to_lowercase());
     recipes.sort_by_key(|r| r.blueprint_id);
-    Ok(Dataset { entries: out, recipes: Recipes::new(recipes, items), skills, pi, map })
+    Ok(Dataset { entries: out, recipes: Recipes::new(recipes, items), skills, pi, map, dogma })
 }
 
 pub fn download_sde(dest: &Path, p: &Progress) -> Result<(), String> {

@@ -3,6 +3,7 @@
 
 pub mod changelog;
 pub mod colonies;
+pub mod dogma;
 pub mod esi;
 pub mod gamedata;
 pub mod icons;
