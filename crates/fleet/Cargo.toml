@@ -1,0 +1,13 @@
+[package]
+name = "tetherworks-fleet"
+description = "Fleet Planner, a Tetherworks tool: mining fleet output from fits, skills and pilots."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+tetherworks-core.workspace = true
+eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true

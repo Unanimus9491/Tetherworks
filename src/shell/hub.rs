@@ -19,14 +19,7 @@ pub struct Planned {
     pub icon: Icon,
 }
 
-pub const PLANNED: [Planned; 1] = [
-    Planned {
-        name: "Fleet Planner",
-        tagline: "Mining fleet output from fits, skills and pilots",
-        blurb: ["Pick your pilots and their fits.", "See yield per hour, per ship and fleet-wide."],
-        icon: Icon::Mining,
-    },
-];
+pub const PLANNED: [Planned; 0] = [];
 
 const TILE_H: f32 = 236.0;
 const TILE_GAP: f32 = 14.0;

@@ -124,6 +124,8 @@ pub struct Shared {
     pub skill_types: Arc<Vec<gamedata::SkillType>>,
     /// Planetary Interaction game data (schematics, tiers, planet types, building figures).
     pub pi: Arc<crate::pi::PiData>,
+    /// Mining dogma from the game data (Fleet Planner): items, their rules and how they combine.
+    pub dogma: Arc<crate::dogma::DogmaData>,
     /// Bumped whenever `entries`, `recipes`, `accounts`, `details` or `jobs` change, so tools know to refresh.
     pub rev: u64,
     pub settings: Settings,
@@ -162,6 +164,7 @@ impl Shared {
             pi_plans: Arc::new(PiPlansView::default()),
             skill_types: Arc::new(gamedata::load_skill_types(&dir)),
             pi: Arc::new(crate::pi::PiData::load(&dir)),
+            dogma: Arc::new(crate::dogma::DogmaData::load(&dir)),
             rev: 1,
             settings: Settings::load(&dir),
             dir,

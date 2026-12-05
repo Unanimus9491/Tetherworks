@@ -2985,6 +2985,7 @@ dependencies = [
  "serde_json",
  "tetherworks-collection",
  "tetherworks-core",
+ "tetherworks-fleet",
  "tetherworks-industry",
  "tetherworks-pi",
  "winresource",
@@ -3016,6 +3017,16 @@ dependencies = [
  "ureq",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "tetherworks-fleet"
+version = "0.8.0"
+dependencies = [
+ "eframe",
+ "serde",
+ "serde_json",
+ "tetherworks-core",
 ]
 
 [[package]]

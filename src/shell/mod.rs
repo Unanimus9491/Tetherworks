@@ -12,6 +12,7 @@ use tetherworks_core::widgets::*;
 use tetherworks_collection::CollectionTool;
 use tetherworks_industry::IndustryTool;
 use tetherworks_pi::PiTool;
+use tetherworks_fleet::FleetTool;
 use tetherworks_core::tool::Tool;
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 use std::path::PathBuf;
@@ -68,7 +69,7 @@ impl TetherworksApp {
             .and_then(|k| CardStyle::from_key(&k))
             .unwrap_or(CardStyle::Chamfered);
         set_card_style(&ctx, style);
-        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CollectionTool::new(&sh)), Box::new(IndustryTool::new(&sh)), Box::new(PiTool::new(&sh))];
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CollectionTool::new(&sh)), Box::new(IndustryTool::new(&sh)), Box::new(PiTool::new(&sh)), Box::new(FleetTool::new(&sh))];
         let dialog = if sh.entries.is_empty() {
             Dialog::FirstRun
         } else if sh.entries.iter().all(|e| e.market_path.is_empty()) {
@@ -222,11 +223,12 @@ impl TetherworksApp {
                     Err(e) => format!("\n\n{e}"),
                 };
                 // mining dogma (Fleet Planner): same rule
-                let dogma_note = match tetherworks_core::dogma::check_new(&dataset.dogma, &tetherworks_core::dogma::DogmaData::load(&self.sh.dir)) {
+                let dogma_note = match tetherworks_core::dogma::check_new(&dataset.dogma, &self.sh.dogma) {
                     Ok(()) => {
                         if let Ok(json) = serde_json::to_vec(&dataset.dogma) {
                             let _ = data::atomic_write(&self.sh.dir.join(tetherworks_core::dogma::DOGMA_FILE), &json);
                         }
+                        self.sh.dogma = Arc::new(dataset.dogma);
                         String::new()
                     }
                     Err(e) => format!("\n\n{e}"),

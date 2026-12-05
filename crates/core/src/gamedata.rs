@@ -656,9 +656,10 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
         let mut b = crate::dogma::Builder::default();
         for (&id, t) in &types {
             let cat = t.group_id.and_then(|g| groups.get(&g)).and_then(|(_, c)| *c).unwrap_or(0);
-            b.types.insert(id, (t.name.clone(), t.group_id.unwrap_or(0), cat, t.published, t.volume));
+            b.types.insert(id, (t.name.clone(), t.group_id.unwrap_or(0), cat, t.published, t.volume, t.capacity));
         }
         b.categories = categories.clone();
+        b.groups = groups.iter().map(|(&g, (n, _))| (g, n.clone())).collect();
         let mut any = false;
         for (file, read) in [
             ("dogmaAttributes.jsonl", crate::dogma::Builder::attr_line as fn(&mut crate::dogma::Builder, &str)),

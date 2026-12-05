@@ -31,6 +31,7 @@ pub const MINING_ATTRS: &[&str] = &[
     "maxGroupActive",
     "maxGroupOnline",
     "generalMiningHoldCapacity",
+    "fleetHangarCapacity",
     "capacity",
     "specializationAsteroidTypeList",
     "compressibleItemsTypeList",
@@ -51,6 +52,17 @@ pub const MINING_ATTRS: &[&str] = &[
     "warfareBuff3Multiplier",
     "warfareBuff4Multiplier",
     "skillLevel",
+    "hiSlots",
+    "medSlots",
+    "lowSlots",
+    "rigSlots",
+    "maxSubSystems",
+    "chargeGroup1",
+    "chargeGroup2",
+    "chargeGroup3",
+    "chargeGroup4",
+    "chargeGroup5",
+    "chargeSize",
     "requiredSkill1",
     "requiredSkill2",
     "requiredSkill3",
@@ -84,6 +96,8 @@ pub struct DogmaData {
     pub volumes: HashMap<u32, f64>,
     /// Category names by ID (for "is this a skill / drone …").
     pub categories: HashMap<u32, String>,
+    /// Group names by ID (for showing what a module is).
+    pub groups: HashMap<u32, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -139,6 +153,54 @@ pub struct TypeInfo {
     pub category: u32,
     pub attrs: Vec<(u32, f64)>,
     pub effects: Vec<u32>,
+    /// Which rack a module fits in (from its slot effect), if it's a module.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<Slot>,
+}
+
+/// A ship's racks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Slot {
+    High,
+    Medium,
+    Low,
+    Rig,
+    Subsystem,
+}
+
+impl Slot {
+    pub const ALL: [Slot; 5] = [Slot::High, Slot::Medium, Slot::Low, Slot::Rig, Slot::Subsystem];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Slot::High => "High slots",
+            Slot::Medium => "Medium slots",
+            Slot::Low => "Low slots",
+            Slot::Rig => "Rigs",
+            Slot::Subsystem => "Subsystems",
+        }
+    }
+
+    /// The effect (by name) that puts a module in this rack, and the ship attribute (by name) that says how many.
+    fn effect(self) -> &'static str {
+        match self {
+            Slot::High => "hiPower",
+            Slot::Medium => "medPower",
+            Slot::Low => "loPower",
+            Slot::Rig => "rigSlot",
+            Slot::Subsystem => "subSystem",
+        }
+    }
+
+    pub fn count_attr(self) -> &'static str {
+        match self {
+            Slot::High => "hiSlots",
+            Slot::Medium => "medSlots",
+            Slot::Low => "lowSlots",
+            Slot::Rig => "rigSlots",
+            Slot::Subsystem => "maxSubSystems",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +271,48 @@ impl DogmaData {
         Pilot { skills: self.skills().map(|s| (s, level)).collect() }
     }
 
+    pub fn group_name(&self, type_id: u32) -> &str {
+        self.types.get(&type_id).and_then(|t| self.groups.get(&t.group)).map_or("", String::as_str)
+    }
+
+    pub fn slot(&self, type_id: u32) -> Option<Slot> {
+        self.types.get(&type_id).and_then(|t| t.slot)
+    }
+
+    pub fn in_category(&self, type_id: u32, category: &str) -> bool {
+        self.category_name(type_id) == category
+    }
+
+    /// An item's own value for an attribute (by name), before anything changes it.
+    pub fn base(&self, type_id: u32, attr: &str) -> Option<f64> {
+        let a = self.attr(attr)?;
+        self.types.get(&type_id)?.attrs.iter().find(|(id, _)| *id == a).map(|(_, v)| *v)
+    }
+
+    /// Every item in a category (by name), sorted by name.
+    pub fn of_category(&self, category: &str) -> Vec<u32> {
+        let mut v: Vec<u32> = self.types.keys().copied().filter(|&t| self.in_category(t, category)).collect();
+        v.sort_by_cached_key(|t| self.name(*t).to_lowercase());
+        v
+    }
+
+    /// Charges a module can load (crystals, burst charges…): its `chargeGroupN` groups, and its charge size if it has one.
+    pub fn charges_for(&self, module: u32) -> Vec<u32> {
+        let groups: Vec<u32> = (1..=5).filter_map(|n| self.base(module, &format!("chargeGroup{n}"))).map(|g| g as u32).filter(|g| *g > 0).collect();
+        if groups.is_empty() {
+            return vec![];
+        }
+        let size = self.base(module, "chargeSize");
+        let mut v: Vec<u32> = self
+            .types
+            .iter()
+            .filter(|(id, t)| groups.contains(&t.group) && (size.is_none() || self.base(**id, "chargeSize").is_none_or(|s| Some(s) == size)))
+            .map(|(&id, _)| id)
+            .collect();
+        v.sort_by_cached_key(|t| self.name(*t).to_lowercase());
+        v
+    }
+
     /// m³ per unit after compression ÷ before, for a raw ore/ice/gas (None if it can't be compressed).
     pub fn compression_ratio(&self, raw: u32) -> Option<f64> {
         let c = self.compressed.get(&raw)?;
@@ -231,9 +335,11 @@ pub fn check_new(new: &DogmaData, current: &DogmaData) -> Result<(), String> {
 /// Collects the SDE files line by line, then trims them to what mining needs ([`Builder::finish`]).
 #[derive(Default)]
 pub struct Builder {
-    /// Every type: (name, group, category, published, volume).
-    pub types: HashMap<u32, (String, u32, u32, bool, f64)>,
+    /// Every type: (name, group, category, published, volume, capacity). Cargo capacity lives on the type, not in
+    /// its dogma, so [`Builder::finish`] gives it to the `capacity` attribute.
+    pub types: HashMap<u32, (String, u32, u32, bool, f64, f64)>,
     pub categories: HashMap<u32, String>,
+    pub groups: HashMap<u32, String>,
     attrs: HashMap<u32, AttrInfo>,
     effects: HashMap<u32, EffectInfo>,
     type_dogma: HashMap<u32, TypeDogma>,
@@ -524,22 +630,31 @@ impl Builder {
                 }
             }
         }
+        let capacity_attr = id_of("capacity");
         let kept_cats: HashSet<u32> = self.categories.iter().filter(|(_, n)| KEPT_CATEGORIES.contains(&n.as_str())).map(|(&id, _)| id).collect();
         let mut types = HashMap::new();
         let mut used_effects: HashSet<u32> = HashSet::new();
-        for (&id, (attrs, effects)) in &self.type_dogma {
-            let Some((name, group, cat, published, _)) = self.types.get(&id) else { continue };
+        let slot_effects: Vec<(Slot, u32)> =
+            Slot::ALL.iter().filter_map(|s| self.effects.iter().find(|(_, e)| e.name == s.effect()).map(|(&id, _)| (*s, id))).collect();
+        let none: TypeDogma = (vec![], vec![]);
+        for (&id, (name, group, cat, published, ..)) in &self.types {
             if !published || !kept_cats.contains(cat) {
                 continue;
             }
-            let attrs: Vec<(u32, f64)> = attrs.iter().filter(|(a, _)| need.contains(a)).copied().collect();
+            let (attrs, effects) = self.type_dogma.get(&id).unwrap_or(&none);
+            let slot = slot_effects.iter().find(|(_, e)| effects.contains(e)).map(|(s, _)| *s);
+            let mut attrs: Vec<(u32, f64)> = attrs.iter().filter(|(a, _)| need.contains(a)).copied().collect();
+            let capacity = self.types[&id].5;
+            if let Some(cap) = capacity_attr.filter(|_| capacity > 0.0)
+                && !attrs.iter().any(|(a, _)| *a == cap)
+            {
+                attrs.push((cap, capacity));
+            }
             let effects: Vec<u32> =
                 effects.iter().filter(|e| self.effects.get(e).is_some_and(|e| e.mods.iter().any(|m| need.contains(&m.modified)))).copied().collect();
-            if attrs.is_empty() && effects.is_empty() {
-                continue;
-            }
             used_effects.extend(&effects);
-            types.insert(id, TypeInfo { name: name.clone(), group: *group, category: *cat, attrs, effects });
+            // every item is kept, with or without mining rules, so a pasted fit always reads in full
+            types.insert(id, TypeInfo { name: name.clone(), group: *group, category: *cat, attrs, effects, slot });
         }
         let effects = used_effects
             .iter()
@@ -591,12 +706,14 @@ impl Builder {
         {
             for id in &named {
                 if let Some((name, group, cat, ..)) = self.types.get(id) {
-                    types.entry(*id).or_insert_with(|| TypeInfo { name: name.clone(), group: *group, category: *cat, attrs: vec![], effects: vec![] });
+                    types.entry(*id).or_insert_with(|| TypeInfo { name: name.clone(), group: *group, category: *cat, attrs: vec![], effects: vec![], slot: None });
                 }
             }
         }
         let categories = self.categories.clone();
-        DogmaData { attrs, effects, types, buffs: self.buffs, type_lists, compressed: self.compressed, volumes, categories }
+        let used_groups: HashSet<u32> = types.values().map(|t| t.group).collect();
+        let groups = self.groups.iter().filter(|(g, _)| used_groups.contains(g)).map(|(&g, n)| (g, n.clone())).collect();
+        DogmaData { attrs, effects, types, buffs: self.buffs, type_lists, compressed: self.compressed, volumes, categories, groups }
     }
 }
 
@@ -1191,6 +1308,31 @@ mod tests {
         assert!(c.running(&fit).iter().all(|r| *r), "both harvesters run");
     }
 
+    /// Validation 8: a hauler's holds. Unan's Occator "Dark Star" (Gallente Hauler V, Transport Ships IV). The base
+    /// cargo hold is on the type, not in its dogma, so this also checks the builder hands it over.
+    #[test]
+    fn hauler_holds_match_the_game() {
+        let d = data();
+        let p = pilot(&d, &[("Transport Ships", 4)]);
+        let m = |n: &str| Module::new(id(&d, n));
+        let mut modules = vec![m("Expanded Cargohold II"); 6];
+        for n in [
+            "Medium Micro Jump Drive",
+            "10MN Y-S8 Compact Afterburner",
+            "50MN Y-T8 Compact Microwarpdrive",
+            "Improved Cloaking Device II",
+            "Interdiction Nullifier II",
+            "Medium Hyperspatial Velocity Optimizer II",
+            "Medium Hyperspatial Velocity Optimizer II",
+        ] {
+            modules.push(m(n));
+        }
+        let fit = Fit { ship: id(&d, "Occator"), modules, drones: vec![], implants: vec![] };
+        let c = Calc::new(&d, &fit, &p, &[]);
+        assert!(close(c.get(c.ship, "capacity"), 16754.3, 0.05), "{}", c.get(c.ship, "capacity"));
+        assert!(close(c.get(c.ship, "fleetHangarCapacity"), 60000.0, 1e-6), "{}", c.get(c.ship, "fleetHangarCapacity"));
+    }
+
     #[test]
     fn compression_ratios_come_from_the_data() {
         let d = data();
@@ -1246,13 +1388,28 @@ mod tests {
             "Ice Harvester Upgrade II",
             "Ice Harvester II",
             "10MN Y-S8 Compact Afterburner",
+            "Occator",
+            "Expanded Cargohold II",
+            "Medium Micro Jump Drive",
+            "50MN Y-T8 Compact Microwarpdrive",
+            "Improved Cloaking Device II",
+            "Interdiction Nullifier II",
+            "Medium Hyperspatial Velocity Optimizer II",
+            "Hobgoblin I",
+            "Hobgoblin II",
+            "Mining Drone I",
+            "Acolyte I",
+            "Simple Asteroid Mining Crystal Type A I",
+            "Complex Asteroid Mining Crystal Type A I",
+            "Miasmos",
+            "Orca",
         ];
         let mut keep: HashSet<u32> = names.iter().map(|n| full.type_by_name(n).unwrap_or_else(|| panic!("{n}"))).collect();
         keep.extend(full.skills());
         for raw in [full.type_by_name("Veldspar").unwrap(), full.type_by_name("Blue Ice").unwrap()] {
             keep.insert(full.compressed[&raw]);
         }
-        let mut d = DogmaData { attrs: full.attrs.clone(), buffs: full.buffs.clone(), categories: full.categories.clone(), ..Default::default() };
+        let mut d = DogmaData { attrs: full.attrs.clone(), buffs: full.buffs.clone(), categories: full.categories.clone(), groups: full.groups.clone(), ..Default::default() };
         for id in &keep {
             let t = full.types[id].clone();
             for e in &t.effects {
