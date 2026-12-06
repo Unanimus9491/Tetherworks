@@ -3,6 +3,9 @@
 What's new in each version of Tetherworks (called Slipway before 0.7.0). The app shows these under Help › What's new, and each GitHub
 release uses its version's section. Newest first; one `## <version>` heading per release.
 
+## 0.9.1
+- Two new tools are on the way, shown on the hub as Coming soon: NPC Market, a browser for everything NPCs sell across every region, and Hoarder's Vault, for your ore stockpile, what its minerals are worth and how many ships your blueprints can build from it.
+
 ## 0.9.0
 - Fleet Planner is here, in Beta: plan a mining fleet and see what it brings in, worked out from EVE's own game data. Update game data once after updating, so Tetherworks can read ships, modules and their mining bonuses.
 - Fits: paste a fit from EVE's fitting window (or any EFT fit) and it's read line by line, with anything it doesn't recognise listed. Or build one in the app: pick a hull and fill its slots. Each fit gets a role on the fleet board, Booster, Miner, Hauler or Guard, worked out from what it carries, and you can change it. Gold tags show which modules count, and you're told when more bursts or gas scoops are fitted than the hull can run.

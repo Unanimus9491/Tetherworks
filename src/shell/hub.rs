@@ -19,7 +19,20 @@ pub struct Planned {
     pub icon: Icon,
 }
 
-pub const PLANNED: [Planned; 0] = [];
+pub const PLANNED: [Planned; 2] = [
+    Planned {
+        name: "NPC Market",
+        tagline: "Everything NPCs sell, in every region",
+        blurb: ["Browse NPC-sold items and blueprints across all regions.", "Live NPC prices, sellers and the nearest station."],
+        icon: Icon::Market,
+    },
+    Planned {
+        name: "Hoarder's Vault",
+        tagline: "Revel in riches",
+        blurb: ["See your stockpiled ore and what its minerals are worth.", "Count the ships your blueprints can build from it."],
+        icon: Icon::Vault,
+    },
+];
 
 const TILE_H: f32 = 236.0;
 const TILE_GAP: f32 = 14.0;
@@ -266,6 +279,34 @@ fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, dim: f32) {
             let mut pts: Vec<Pos2> = rock.iter().map(|&(x, y)| at(x, y)).collect();
             pts.push(pts[0]);
             p.line(pts, pale);
+        }
+        Icon::Market => {
+            // awning, scalloped edge, posts and counter, and a gold price tag
+            p.line(vec![at(10.0, 8.0), at(38.0, 8.0), at(42.0, 16.0), at(6.0, 16.0), at(10.0, 8.0)], pale);
+            let scallops: Vec<Pos2> = (0..=36)
+                .map(|i| {
+                    let x = 6.0 + i as f32;
+                    let t = (x - 6.0) / 6.0 * std::f32::consts::PI;
+                    at(x, 16.0 + 2.5 * t.sin().abs())
+                })
+                .collect();
+            p.line(scallops, pale);
+            p.line_segment([at(10.0, 20.0), at(10.0, 42.0)], faint);
+            p.line_segment([at(38.0, 20.0), at(38.0, 42.0)], faint);
+            p.line_segment([at(6.0, 42.0), at(42.0, 42.0)], faint);
+            p.line(vec![at(19.0, 27.0), at(27.0, 27.0), at(31.0, 31.5), at(27.0, 36.0), at(19.0, 36.0), at(19.0, 27.0)], gold);
+            p.circle_filled(at(22.5, 31.5), 1.6 * k, GOLD.gamma_multiply(dim));
+        }
+        Icon::Vault => {
+            // door, hinges, and a gold wheel handle
+            p.rect_stroke(Rect::from_min_max(at(6.0, 6.0), at(42.0, 42.0)), 0.0, pale, egui::StrokeKind::Middle);
+            p.line_segment([at(6.0, 14.0), at(10.0, 14.0)], faint);
+            p.line_segment([at(6.0, 34.0), at(10.0, 34.0)], faint);
+            p.circle_stroke(at(25.0, 24.0), 11.0 * k, faint);
+            p.circle_stroke(at(25.0, 24.0), 4.0 * k, gold);
+            for (a, b) in [((25.0, 20.0), (25.0, 14.0)), ((25.0, 28.0), (25.0, 34.0)), ((21.0, 24.0), (15.0, 24.0)), ((29.0, 24.0), (35.0, 24.0))] {
+                p.line_segment([at(a.0, a.1), at(b.0, b.1)], gold);
+            }
         }
     }
 }

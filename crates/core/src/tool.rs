@@ -128,4 +128,8 @@ pub enum Icon {
     Industry,
     Planet,
     Mining,
+    /// A market stall with a price tag (NPC Market).
+    Market,
+    /// A vault door with a wheel handle (Hoarder's Vault).
+    Vault,
 }

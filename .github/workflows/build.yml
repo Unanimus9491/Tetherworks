@@ -36,11 +36,7 @@ jobs:
 
       - name: Rename exe
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        # Slipway.exe is the same file under the old name, so copies of Slipway (0.6.x and earlier)
-        # can still find and install the update. Drop it once most people have moved to Tetherworks.
-        run: |
-          Copy-Item target/release/tetherworks.exe Tetherworks.exe
-          Copy-Item Tetherworks.exe Slipway.exe
+        run: Copy-Item target/release/tetherworks.exe Tetherworks.exe
 
       - name: Upload exe
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
@@ -68,7 +64,5 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            Tetherworks.exe
-            Slipway.exe
+          files: Tetherworks.exe
           body_path: release_notes.md
