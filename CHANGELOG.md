@@ -3,6 +3,15 @@
 What's new in each version of Tetherworks (called Slipway before 0.7.0). The app shows these under Help › What's new, and each GitHub
 release uses its version's section. Newest first; one `## <version>` heading per release.
 
+## 0.9.0
+- Fleet Planner is here, in Beta: plan a mining fleet and see what it brings in, worked out from EVE's own game data. Update game data once after updating, so Tetherworks can read ships, modules and their mining bonuses.
+- Fits: paste a fit from EVE's fitting window (or any EFT fit) and it's read line by line, with anything it doesn't recognise listed. Or build one in the app: pick a hull and fill its slots. Each fit gets a role on the fleet board, Booster, Miner, Hauler or Guard, worked out from what it carries, and you can change it. Gold tags show which modules count, and you're told when more bursts or gas scoops are fitted than the hull can run.
+- Fleet board: drag your characters, or as many all-V pilots as you like, into space and give each a fit. Ships snap to a grid; drag empty space to move around, and arrows on the edge point to ships off screen. Click a ship for its card: its output, which crystal it runs (Tech I or II, Type A, B or C), which burst charges it runs, its industrial core, and the holds a hauler fills. Working › shows how each figure is made, from base through hull, crystal, skills, fit and boosts, and you can type over any of them.
+- The fleet's totals: what it mines per hour (units per hour for ice), critical success chance and bonus, residue and how much it wastes, the boosts in use, and how long each hauler takes to fill, with compression if a compressor in the fleet covers the ore and its industrial core is on.
+- Clear a site: paste your survey scanner results and pick a fleet to see how long it takes to clear, ore by ore and rock by rock (nearest first), with residue emptying rocks faster. It also shows the site's total units, m³ and scanner value, and how many hauler loads it is, compressed or not, counting boosters' fleet hangars and ore holds.
+- Crystals and burst charges are assumed to be stocked, so pasted fits don't need anything in cargo: pick the crystal and charges per ship on the fleet board.
+- Tools can now come out as Beta: open to everyone while they're smoothed out, with a BETA chip on the hub tile and a Beta pill by the tool's name. Tools still in development show as Coming soon instead of Under construction.
+
 ## 0.8.0
 - Planetary Interaction is here. Plan PI chains for any product, see every character's colonies in one place, find systems with the planets you need, and link it all to your Industry Planner plans. Update game data once after updating, so Tetherworks can read EVE's PI buildings and map.
 - Plans: pick a product and a rate per hour to see the whole chain, from raw materials up, with how many facilities each step needs. Plans are kept per character, and Totals adds up what all of them need.

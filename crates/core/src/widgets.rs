@@ -176,6 +176,15 @@ pub fn paint_arc(p: &egui::Painter, c: Pos2, r: f32, frac: f32, stroke: Stroke) 
     p.add(egui::Shape::line(pts, stroke));
 }
 
+/// A gold "Beta" pill, beside a Beta tool's title.
+pub fn beta_pill(ui: &mut Ui) -> egui::Response {
+    let g = ui.painter().layout_no_wrap("Beta".to_string(), font_bold(12.0), GROUND);
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 16.0, 22.0), Sense::hover());
+    shape_fill(ui.painter(), rect, 5.0, 5.0, GOLD);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, GROUND);
+    resp.on_hover_text("This tool works and is still being smoothed out")
+}
+
 /// "⌂ Tetherworks": goes back to the hub. A small painted house, so it doesn't depend on font glyphs.
 pub fn home_button(ui: &mut Ui) -> egui::Response {
     let galley = ui.painter().layout_no_wrap("Tetherworks".to_string(), font_bold(13.5), TEXT);

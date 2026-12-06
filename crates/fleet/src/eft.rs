@@ -5,16 +5,16 @@ use std::collections::BTreeMap;
 
 use tetherworks_core::dogma::{DogmaData, Fit, Module, Slot};
 
+use crate::fits;
+
 /// A fit read from EFT text.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Read {
     pub name: String,
     pub fit: Fit,
-    /// Cargo: (type, count), in the order pasted.
-    pub cargo: Vec<(u32, u32)>,
-    /// Item lines read (not counting blank lines or `[Empty … slot]`).
+    /// Fitting lines read (not counting blank lines, `[Empty … slot]` or cargo).
     pub read: usize,
-    /// Item lines in the text.
+    /// Fitting lines in the text.
     pub lines: usize,
     /// Lines that didn't match anything in the game data, as pasted.
     pub unknown: Vec<String>,
@@ -56,10 +56,11 @@ pub fn read(data: &DogmaData, text: &str) -> Result<Read, Problem> {
     let ship = data.type_by_name(ship_name).filter(|&s| data.in_category(s, "Ship")).ok_or_else(|| Problem::UnknownShip(ship_name.to_string()))?;
     let mut out = Read { name: name.to_string(), fit: Fit { ship, ..Default::default() }, ..Default::default() };
     // Sections are split by blank lines. EFT puts the drone bay in the first section of counted
-    // items and cargo after it; drones further down are cargo.
+    // items and cargo after it. Cargo is skipped quietly: charges are assumed to be stocked.
     let mut section = 0;
     let mut blank = true;
     let mut drone_section: Option<usize> = None;
+    let mut in_cargo = false;
     for line in lines {
         if line.is_empty() {
             blank = true;
@@ -72,7 +73,6 @@ pub fn read(data: &DogmaData, text: &str) -> Result<Read, Problem> {
         if line.starts_with("[Empty") || line.starts_with("[empty") {
             continue;
         }
-        out.lines += 1;
         let (line_body, offline) = match line.strip_suffix("/OFFLINE") {
             Some(l) => (l.trim(), true),
             None => (line, false),
@@ -83,22 +83,29 @@ pub fn read(data: &DogmaData, text: &str) -> Result<Read, Problem> {
             Some((m, c)) if data.type_by_name(m).is_some() => (m.trim(), data.type_by_name(c)),
             _ => (body, None),
         };
-        let Some(id) = data.type_by_name(item) else {
+        let id = data.type_by_name(item);
+        let cat = id.map_or("", |t| data.category_name(t));
+        let drone_bay = cat == "Drone" && n.is_some() && !in_cargo && drone_section.is_none_or(|s| s == section);
+        if n.is_some() && !drone_bay || !matches!(cat, "" | "Module" | "Implant" | "Drone") || cat == "Drone" && n.is_none() {
+            in_cargo = in_cargo || n.is_some();
+            continue; // cargo
+        }
+        out.lines += 1;
+        let Some(id) = id else {
             out.unknown.push(line.to_string());
             continue;
         };
         out.read += 1;
-        let cat = data.category_name(id);
-        match (cat, n) {
-            ("Module", None) => out.fit.modules.push(Module { type_id: id, charge, active: !offline }),
-            ("Implant", None) => out.fit.implants.push(id),
-            ("Drone", Some(n)) if drone_section.is_none_or(|s| s == section) && out.cargo.is_empty() => {
+        match cat {
+            "Module" => out.fit.modules.push(Module { type_id: id, charge, active: !offline }),
+            "Implant" => out.fit.implants.push(id),
+            _ => {
                 drone_section = Some(section);
-                out.fit.drones.extend(std::iter::repeat_n(id, n as usize));
+                out.fit.drones.extend(std::iter::repeat_n(id, n.unwrap_or(1) as usize));
             }
-            _ => add(&mut out.cargo, id, n.unwrap_or(1)),
         }
     }
+    fits::settle(data, &mut out.fit);
     Ok(out)
 }
 
@@ -118,8 +125,8 @@ pub fn drone_counts(fit: &Fit) -> Vec<(u32, u32)> {
     v
 }
 
-/// The fit as EFT text: low, medium, high, rigs, subsystems, drones, cargo.
-pub fn write(data: &DogmaData, name: &str, fit: &Fit, cargo: &[(u32, u32)]) -> String {
+/// The fit as EFT text: low, medium, high, rigs, subsystems, implants, drones.
+pub fn write(data: &DogmaData, name: &str, fit: &Fit) -> String {
     let mut s = format!("[{}, {}]\n", data.name(fit.ship), name);
     let order = [Slot::Low, Slot::Medium, Slot::High, Slot::Rig, Slot::Subsystem];
     let mut racks: BTreeMap<usize, Vec<String>> = BTreeMap::new();
@@ -153,12 +160,6 @@ pub fn write(data: &DogmaData, name: &str, fit: &Fit, cargo: &[(u32, u32)]) -> S
     }
     for (d, n) in drone_counts(fit) {
         s.push_str(&format!("{} x{n}\n", data.name(d)));
-    }
-    if !fit.drones.is_empty() {
-        s.push('\n');
-    }
-    for (c, n) in cargo {
-        s.push_str(&format!("{} x{n}\n", data.name(*c)));
     }
     s.trim_end().to_string() + "\n"
 }
@@ -286,18 +287,19 @@ Medium EM Shield Reinforcer II
     }
 
     #[test]
-    fn sorts_drones_from_cargo() {
+    fn skips_cargo_quietly() {
         let d = data();
         let r = read(&d, METEOR_GNASHER).unwrap();
         assert_eq!(r.name, "Meteor Gnasher");
         assert_eq!(d.name(r.fit.ship), "Hulk");
         assert_eq!(r.fit.modules.len(), 9);
         assert_eq!(r.fit.drones.len(), 10, "Hobgoblin I x5 + Mining Drone I x5");
-        assert_eq!(r.cargo.len(), 3);
-        assert_eq!(r.cargo[2], (d.type_by_name("Coherent Asteroid Mining Crystal Type A I").unwrap(), 3));
+        assert_eq!(r.lines, 11, "9 modules and 2 drone lines; the crystals in cargo aren't counted");
         let p = read(&d, PORPOISE).unwrap();
-        assert_eq!(p.cargo.iter().map(|c| c.1).sum::<u32>(), 548 + 547, "burst charges are cargo");
         assert_eq!(p.fit.drones.len(), 10);
+        assert_eq!(p.lines, 15, "nor the burst charges");
+        let bursts: Vec<String> = p.fit.modules.iter().filter_map(|m| m.charge).map(|c| d.name(c)).collect();
+        assert_eq!(bursts, ["Mining Laser Optimization Charge", "Mining Laser Field Enhancement Charge"], "bursts get charges in order");
     }
 
     #[test]
@@ -313,7 +315,7 @@ Medium EM Shield Reinforcer II
         let d = data();
         let text = "[Hulk, Test]\nModulated Strip Miner II, Coherent Asteroid Mining Crystal Type A I\nMining Laser Upgrade II /OFFLINE\n[Empty Low slot]\nNot A Real Module\n";
         let r = read(&d, text).unwrap();
-        assert_eq!(r.fit.modules[0].charge, d.type_by_name("Coherent Asteroid Mining Crystal Type A I"));
+        assert_eq!(r.fit.modules[0].charge, None, "crystals aren't kept: the planner picks one for the ore");
         assert!(!r.fit.modules[1].active);
         assert_eq!((r.read, r.lines), (2, 3));
         assert_eq!(r.unknown, vec!["Not A Real Module".to_string()]);
@@ -326,8 +328,8 @@ Medium EM Shield Reinforcer II
         let d = data();
         for text in ALL {
             let r = read(&d, text).unwrap();
-            let again = read(&d, &write(&d, &r.name, &r.fit, &r.cargo)).unwrap();
-            assert_eq!((&again.fit, &again.cargo, &again.name), (&r.fit, &r.cargo, &r.name));
+            let again = read(&d, &write(&d, &r.name, &r.fit)).unwrap();
+            assert_eq!((&again.fit, &again.name), (&r.fit, &r.name));
         }
     }
 }

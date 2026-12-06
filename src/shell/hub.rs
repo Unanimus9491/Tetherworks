@@ -8,7 +8,7 @@ use tetherworks_core::icons::{Icons, origin};
 use tetherworks_core::shared::Shared;
 use tetherworks_core::theme::*;
 use tetherworks_core::widgets::*;
-use tetherworks_core::tool::{Icon, Summary, Tone, Tool, dev_only, usable};
+use tetherworks_core::tool::{Icon, Stage, Summary, Tone, Tool, dev_only, stage, usable};
 use eframe::egui::{self, Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, Vec2, pos2, vec2};
 
 /// Tools that aren't built yet, shown on the hub as "Coming soon".
@@ -103,23 +103,24 @@ fn tiles(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>]) -> Option<usize>
     let mut open = None;
     for (i, tool) in tools.iter().enumerate() {
         let rect = at(i);
-        let dev = dev_only(tool.as_ref(), sh);
-        if dev || !usable(tool.as_ref(), sh) {
-            // still being built: everyone sees "Under construction"; only the developer can click through
-            let blurb = ["Being built right now.", "It opens here once it's ready."];
-            planned_tile(ui.painter(), rect, tool.name(), tool.tagline(), &blurb, tool.icon(), "UNDER CONSTRUCTION");
-            if dev {
-                let resp = ui.interact(rect, ui.scope_id().with(("tile", tool.id())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                if resp.clicked() {
-                    open = Some(i);
-                }
-            }
+        if !usable(tool.as_ref(), sh) {
+            // in development: everyone else sees it coming
+            let blurb = ["Being built right now.", "It opens here in a future update."];
+            planned_tile(ui.painter(), rect, tool.name(), tool.tagline(), &blurb, tool.icon(), "COMING SOON");
             continue;
         }
+        // the developer opens tools still in development (DEV); Beta tools are open to everyone (BETA)
+        let chip = if dev_only(tool.as_ref(), sh) {
+            Some("DEV")
+        } else if stage(tool.as_ref(), sh) == Stage::Beta {
+            Some("BETA")
+        } else {
+            None
+        };
         let resp = ui.interact(rect, ui.scope_id().with(("tile", tool.id())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let icon = tool.icon();
         let is_last = last.as_deref() == Some(tool.id());
-        live_tile(ui.painter(), rect, tool.name(), tool.tagline(), icon, &tool.summary(sh), is_last, resp.hovered());
+        live_tile(ui.painter(), rect, tool.name(), tool.tagline(), icon, &tool.summary(sh), is_last, resp.hovered(), chip);
         if resp.clicked() {
             open = Some(i);
         }
@@ -131,7 +132,7 @@ fn tiles(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>]) -> Option<usize>
 }
 
 /// Icon, name and tagline across the top of a tile. Returns the y below them.
-fn tile_head(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, icon: Icon, dim: f32) -> f32 {
+fn tile_head(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, icon: Icon, dim: f32, chip: Option<&str>) -> f32 {
     let fade = |c: Color32| c.gamma_multiply(dim);
     let icon_r = Rect::from_min_size(rect.min + vec2(16.0, 16.0), Vec2::splat(ICON));
     paint_icon(p, icon_r, icon, dim);
@@ -142,7 +143,15 @@ fn tile_head(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, icon: Ico
     let block_h = name_g.size().y + 3.0 + tag_g.size().y;
     let top = (icon_r.center().y - block_h / 2.0).max(rect.top() + 12.0);
     let name_h = name_g.size().y;
+    let name_w = name_g.size().x;
     p.galley(pos2(tx, top), name_g, TEXT);
+    if let Some(chip) = chip {
+        // BETA / DEV beside the name
+        let g = p.layout_no_wrap(chip.to_string(), font_bold(10.0), GROUND);
+        let r = Rect::from_min_size(pos2(tx + name_w.min(wrap - g.size().x - 14.0) + 8.0, top + name_h / 2.0 - 9.0), vec2(g.size().x + 12.0, 18.0));
+        shape_fill(p, r, 4.0, 4.0, if chip == "BETA" { GOLD } else { MUTED });
+        p.galley(r.center() - g.size() / 2.0, g, GROUND);
+    }
     let tag_bottom = top + name_h + 3.0 + tag_g.size().y;
     p.galley(pos2(tx, top + name_h + 3.0), tag_g, MUTED);
     tag_bottom.max(icon_r.bottom())
@@ -155,9 +164,9 @@ fn tile_footer_line(p: &egui::Painter, rect: Rect) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn live_tile(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, icon: Icon, s: &Summary, is_last: bool, hovered: bool) {
+fn live_tile(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, icon: Icon, s: &Summary, is_last: bool, hovered: bool, chip: Option<&str>) {
     shape_fill(p, rect, 10.0, CUT, CHARCOAL);
-    let head_bottom = tile_head(p, rect, name, tagline, icon, 1.0);
+    let head_bottom = tile_head(p, rect, name, tagline, icon, 1.0, chip);
     let body_top = head_bottom + 18.0;
     let mut tx = rect.left() + 16.0;
     if let Some((outer, inner)) = s.dial {
@@ -192,7 +201,7 @@ fn live_tile(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, icon: Ico
 fn planned_tile(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, blurb: &[&str; 2], icon: Icon, label: &str) {
     const DIM: f32 = 0.45;
     shape_fill(p, rect, 10.0, CUT, CHARCOAL);
-    let head_bottom = tile_head(p, rect, name, tagline, icon, DIM);
+    let head_bottom = tile_head(p, rect, name, tagline, icon, DIM, None);
     let mut y = head_bottom + 18.0;
     let wrap = rect.width() - 32.0;
     for line in blurb {
@@ -203,7 +212,7 @@ fn planned_tile(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, blurb:
     }
     let fy = tile_footer_line(p, rect);
     p.text(pos2(rect.left() + 16.0, fy), Align2::LEFT_CENTER, "In development", font(12.0), MUTED);
-    // "COMING SOON" / "UNDER CONSTRUCTION" label with a thin outline
+    // "COMING SOON" label with a thin outline
     let g = p.layout_no_wrap(label.to_string(), font_bold(10.5), GOLD_PALE);
     let lr = Rect::from_min_size(pos2(rect.right() - 16.0 - g.size().x - 16.0, fy - 10.0), vec2(g.size().x + 16.0, 20.0));
     shape_stroke(p, lr, 4.0, 4.0, Stroke::new(1.0, pale_gold_a(110)));

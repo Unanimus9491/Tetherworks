@@ -7,6 +7,8 @@ mod board;
 pub mod eft;
 pub mod fits;
 pub mod fleets;
+pub mod site;
+mod site_tab;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,11 +19,12 @@ use tetherworks_core::gamedata::{atomic_write, load_or_set_aside};
 use tetherworks_core::settings::Settings;
 use tetherworks_core::shared::{Request, Shared};
 use tetherworks_core::theme::*;
-use tetherworks_core::tool::{Icon, Summary, Tone, Tool};
+use tetherworks_core::tool::{Icon, Stage, Summary, Tone, Tool};
 use tetherworks_core::widgets::*;
 
 use fits::{FITS_FILE, Role, SavedFit};
 use fleets::{FLEETS_FILE, Fleet, FleetResult, PilotRef};
+use site::{SITE_FILE, Scan, SiteResult, SiteSave};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
@@ -65,10 +68,7 @@ enum Add {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Target {
     Module(Slot),
-    /// A charge for the module at this index.
-    Charge(usize),
     Drone,
-    Cargo,
 }
 
 enum Dialog {
@@ -115,6 +115,11 @@ pub struct FleetTool {
     target_search: String,
     confirm_delete_fleet: Option<u64>,
     fleets_changed: bool,
+    // Clear a site
+    site: SiteSave,
+    site_changed: bool,
+    site_scan: Option<(String, Scan)>,
+    site_cache: Vec<(String, SiteResult)>,
 }
 
 /// Matches shown at once in the item picker; typing narrows it down.
@@ -135,9 +140,14 @@ impl FleetTool {
     pub fn new(sh: &Shared) -> Self {
         let dir = sh.dir.clone();
         // fits are the user's work: an unreadable file is set aside, never overwritten
-        let fits: Vec<SavedFit> = load_or_set_aside(&dir.join(FITS_FILE)).unwrap_or_default();
+        let mut fits: Vec<SavedFit> = load_or_set_aside(&dir.join(FITS_FILE)).unwrap_or_default();
+        // fits saved before charges were chosen: bursts get their charges (saved with the next change)
+        for f in &mut fits {
+            fits::settle(&sh.dogma, &mut f.fit);
+        }
         let next_id = fits.iter().map(|f| f.id).max().unwrap_or(0) + 1;
         let fleets: Vec<Fleet> = load_or_set_aside(&dir.join(FLEETS_FILE)).unwrap_or_default();
+        let site: SiteSave = load_or_set_aside(&dir.join(SITE_FILE)).unwrap_or_default();
         let fleet_sel = sh.settings.get::<u64>("fleet_fleet").filter(|id| fleets.iter().any(|f| f.id == *id)).or_else(|| fleets.first().map(|f| f.id));
         let sel = sh.settings.get::<u64>("fleet_fit").filter(|id| fits.iter().any(|f| f.id == *id)).or_else(|| fits.first().map(|f| f.id));
         Self {
@@ -166,12 +176,29 @@ impl FleetTool {
             target_search: String::new(),
             confirm_delete_fleet: None,
             fleets_changed: false,
+            site,
+            site_changed: false,
+            site_scan: None,
+            site_cache: vec![],
+        }
+    }
+
+    fn save_site(&self) {
+        if let Ok(json) = serde_json::to_vec_pretty(&self.site) {
+            let _ = atomic_write(&self.dir.join(SITE_FILE), &json);
         }
     }
 
     fn save_fleets(&self) {
         if let Ok(json) = serde_json::to_vec_pretty(&self.fleets) {
             let _ = atomic_write(&self.dir.join(FLEETS_FILE), &json);
+        }
+    }
+
+    /// New bursts get a charge; crystals never stay on modules (the planner picks one for the ore).
+    fn settle_fits(&mut self, d: &DogmaData) {
+        for f in &mut self.fits {
+            fits::settle(d, &mut f.fit);
         }
     }
 
@@ -203,10 +230,10 @@ impl FleetTool {
         self.settings_dirty = true;
     }
 
-    fn add_fit(&mut self, name: String, fit: tetherworks_core::dogma::Fit, cargo: Vec<(u32, u32)>) {
+    fn add_fit(&mut self, name: String, fit: tetherworks_core::dogma::Fit) {
         let id = self.next_id;
         self.next_id += 1;
-        self.fits.push(SavedFit { id, name, fit, cargo, role: None });
+        self.fits.push(SavedFit { id, name, fit, role: None });
         self.select(Some(id));
         self.changed = true;
     }
@@ -219,6 +246,10 @@ impl FleetTool {
             }
             ui.label(RichText::new("›").font(font_bold(22.0)).color(MUTED));
             ui.label(RichText::new("Fleet Planner").font(font_bold(26.0)));
+            if tetherworks_core::tool::stage(&*self, sh) == Stage::Beta {
+                ui.add_space(4.0);
+                beta_pill(ui);
+            }
         });
         ui.add_space(4.0);
     }
@@ -407,7 +438,7 @@ impl FleetTool {
                             ui.add_space(10.0);
                             if shaped_button(ui, "Save fit", true, 32.0).clicked() {
                                 let name = if r.name.is_empty() { d.name(r.fit.ship) } else { r.name.clone() };
-                                new_fit = Some((name, r.fit, r.cargo));
+                                new_fit = Some((name, r.fit));
                             }
                         }
                     }
@@ -432,7 +463,7 @@ impl FleetTool {
                         ui.label(RichText::new(g).font(font_bold(11.5)).color(GOLD_PALE));
                     }
                     if ui.selectable_label(false, d.name(s)).clicked() {
-                        new_fit = Some((format!("New {}", d.name(s)), tetherworks_core::dogma::Fit { ship: s, ..Default::default() }, vec![]));
+                        new_fit = Some((format!("New {}", d.name(s)), tetherworks_core::dogma::Fit { ship: s, ..Default::default() }));
                     }
                 }
                 if ships.len() > shown {
@@ -441,8 +472,8 @@ impl FleetTool {
             }
             None => {}
         }
-        if let Some((name, fit, cargo)) = new_fit {
-            self.add_fit(name, fit, cargo);
+        if let Some((name, fit)) = new_fit {
+            self.add_fit(name, fit);
         }
     }
 
@@ -474,7 +505,7 @@ impl FleetTool {
                 }
                 let f = &self.fits[i];
                 if shaped_button(ui, "Copy EFT", false, 28.0).on_hover_text("Copy this fit to paste into EVE or another tool").clicked() {
-                    ui.ctx().copy_text(eft::write(d, &f.name, &f.fit, &f.cargo));
+                    ui.ctx().copy_text(eft::write(d, &f.name, &f.fit));
                 }
             });
         });
@@ -521,7 +552,11 @@ impl FleetTool {
             self.rack(ui, d, i, slot);
         }
         self.drones(ui, d, i);
-        self.cargo(ui, d, i);
+        ui.label(
+            RichText::new("Crystals and burst charges are chosen per ship on the fleet board and assumed to be stocked, so cargo isn't needed.")
+                .font(font(11.5))
+                .color(MUTED),
+        );
     }
 
     /// One rack: its modules (gold tag on the ones the planner counts) and its empty slots.
@@ -570,22 +605,21 @@ impl FleetTool {
             if let Some(c) = fits::counts(d, module.type_id) {
                 right = tag(ui.painter(), pos2(right, r.center().y), c.label());
             }
-            if !d.charges_for(module.type_id).is_empty() {
-                let label = module.charge.map_or("No charge".to_string(), |c| d.name(c));
+            if fits::takes_crystals(d, module.type_id) {
                 let cr = Rect::from_min_max(pos2(r.left() + r.width() * 0.47, r.top() + 4.0), pos2(right - 8.0, r.bottom() - 4.0));
-                let resp = ui.interact(cr, ui.scope_id().with(("fleet_charge", i, m)), Sense::click());
                 let p = ui.painter();
-                shape(p, cr, 4.0, 4.0, if resp.hovered() { SLOT_LIT } else { CHARCOAL }, Stroke::new(1.0, BORDER));
+                let text = "Crystal chosen per ship on the fleet board".to_string();
+                p.text(pos2(cr.left() + 8.0, cr.center().y), Align2::LEFT_CENTER, elide(p, &text, font(12.5), cr.width() - 16.0), font(12.5), MUTED);
+            } else if fits::is_mining_burst(d, module.type_id) {
+                let cr = Rect::from_min_max(pos2(r.left() + r.width() * 0.47, r.top() + 4.0), pos2(right - 8.0, r.bottom() - 4.0));
+                let p = ui.painter();
                 p.text(
                     pos2(cr.left() + 8.0, cr.center().y),
                     Align2::LEFT_CENTER,
-                    elide(p, &label, font(12.5), cr.width() - 16.0),
+                    elide(p, "Charge chosen per ship on the fleet board", font(12.5), cr.width() - 16.0),
                     font(12.5),
-                    if module.charge.is_some() { GOLD_PALE } else { MUTED },
+                    MUTED,
                 );
-                if resp.on_hover_text("Choose the crystal or charge it loads").on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    self.dialog = Dialog::Pick { target: Target::Charge(m), search: String::new(), focus: true };
-                }
             }
         }
         for _ in fitted.len()..count {
@@ -610,14 +644,6 @@ impl FleetTool {
         let list = self.counted(ui, d, "Drones", &counts, "+ Add drones", Target::Drone);
         if let Some(list) = list {
             self.fits[i].fit.drones = list.iter().flat_map(|(t, n)| std::iter::repeat_n(*t, *n as usize)).collect();
-            self.changed = true;
-        }
-    }
-
-    fn cargo(&mut self, ui: &mut Ui, d: &DogmaData, i: usize) {
-        let cargo = self.fits[i].cargo.clone();
-        if let Some(list) = self.counted(ui, d, "Crystals & charges in cargo", &cargo, "+ Add to cargo", Target::Cargo) {
-            self.fits[i].cargo = list;
             self.changed = true;
         }
     }
@@ -680,12 +706,7 @@ impl FleetTool {
             Target::Module(slot) => {
                 (format!("Add a module · {}", slot.label()), d.of_category("Module").into_iter().filter(|&t| d.slot(t) == Some(slot)).collect())
             }
-            Target::Charge(m) => {
-                let module = self.fits[i].fit.modules.get(m).map_or(0, |m| m.type_id);
-                (format!("Load · {}", d.name(module)), d.charges_for(module))
-            }
             Target::Drone => ("Add drones".into(), d.of_category("Drone")),
-            Target::Cargo => ("Add to cargo · crystals & charges".into(), d.of_category("Charge")),
         };
         let q = search.trim().to_lowercase();
         items.retain(|&t| q.is_empty() || d.name(t).to_lowercase().contains(&q) || d.group_name(t).to_lowercase().contains(&q));
@@ -703,9 +724,6 @@ impl FleetTool {
             }
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                if matches!(target, Target::Charge(_)) && ui.selectable_label(false, RichText::new("No charge").color(MUTED)).clicked() {
-                    picked = Some(None);
-                }
                 let shown = items.len().min(PICK_LIMIT);
                 let mut last = "";
                 for &t in &items[..shown] {
@@ -743,17 +761,8 @@ impl FleetTool {
             let f = &mut self.fits[i];
             match (target, choice) {
                 (Target::Module(_), Some(t)) => f.fit.modules.push(Module::new(t)),
-                (Target::Charge(m), c) => {
-                    if let Some(module) = f.fit.modules.get_mut(m) {
-                        module.charge = c;
-                    }
-                }
                 // a flight of five; the count can be changed afterwards
                 (Target::Drone, Some(t)) => f.fit.drones.extend(std::iter::repeat_n(t, 5)),
-                (Target::Cargo, Some(t)) => match f.cargo.iter_mut().find(|(c, _)| *c == t) {
-                    Some((_, n)) => *n += 1,
-                    None => f.cargo.push((t, 1)),
-                },
                 _ => {}
             }
             self.changed = true;
@@ -762,17 +771,6 @@ impl FleetTool {
         if close {
             self.dialog = Dialog::None;
         }
-    }
-
-    fn coming(&self, ui: &mut Ui, what: &str, blurb: &str) {
-        ui.add_space(60.0);
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new(what).font(font_bold(16.0)));
-            ui.label(RichText::new(blurb).color(MUTED));
-            ui.add_space(6.0);
-            let n = self.fits.len();
-            ui.label(RichText::new(format!("{n} {} in your library so far.", if n == 1 { "fit" } else { "fits" })).color(MUTED));
-        });
     }
 }
 
@@ -863,8 +861,8 @@ impl Tool for FleetTool {
         Icon::Mining
     }
 
-    fn ready(&self) -> bool {
-        false
+    fn stage(&self) -> Stage {
+        Stage::Beta
     }
 
     fn tick(&mut self, _sh: &mut Shared) {}
@@ -885,11 +883,12 @@ impl Tool for FleetTool {
                 match self.tab {
                     Tab::Fits => self.fits_tab(ui, &d),
                     Tab::Fleets => self.fleets_tab(ui, sh, &d),
-                    Tab::Clear => self.coming(ui, "Clear a site comes next", "Paste a survey scan to see how long a fleet takes to clear it."),
+                    Tab::Clear => self.site_tab(ui, sh, &d),
                 }
             });
         if self.changed {
             self.changed = false;
+            self.settle_fits(&d);
             self.facts.clear();
             self.fits_gen += 1;
             self.save_fits();
@@ -897,6 +896,10 @@ impl Tool for FleetTool {
         if self.fleets_changed {
             self.fleets_changed = false;
             self.save_fleets();
+        }
+        if self.site_changed {
+            self.site_changed = false;
+            self.save_site();
         }
     }
 
@@ -943,6 +946,7 @@ impl Tool for FleetTool {
     fn save(&mut self) {
         self.save_fits();
         self.save_fleets();
+        self.save_site();
     }
 
     fn dialogs(&mut self, ctx: &egui::Context, sh: &mut Shared) {
@@ -954,6 +958,7 @@ impl Tool for FleetTool {
             }
             if self.changed {
                 self.changed = false;
+                self.settle_fits(&d);
                 self.facts.clear();
                 self.fits_gen += 1;
                 self.save_fits();
@@ -998,7 +1003,7 @@ mod tests {
         let mut tool = FleetTool::new(&sh);
         let d = data();
         let r = eft::read(&d, PORPOISE).unwrap();
-        tool.fits.push(SavedFit { id: 1, name: r.name, fit: r.fit, cargo: r.cargo, role: None });
+        tool.fits.push(SavedFit { id: 1, name: r.name, fit: r.fit, role: None });
         tool.tab = Tab::Fleets;
         tool.new_fleet();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
@@ -1022,6 +1027,17 @@ mod tests {
         tool.fleets[0].ships[0].fit = Some(1);
         tool.fleets_changed = true;
         frame(vec![], &mut tool, &mut sh);
+        // the other tabs draw too: Clear a site with a scan, and the Fits screen
+        tool.site.text = "Omber\t10,114\t6,068 m3\t1,110,000.00 ISK\t25 km\nJaspet\t1,192\t2,384 m3\t379,000.00 ISK\t26 km\nNope\t1\t1 m3\t1 ISK\t1 km".into();
+        tool.site.fleet = Some(tool.fleets[0].id);
+        tool.tab = Tab::Clear;
+        frame(vec![], &mut tool, &mut sh);
+        let (scan, res) = tool.site_result(&sh.dogma.clone(), &sh, tool.fleets[0].id).unwrap();
+        assert_eq!((scan.rocks.len(), scan.unknown.len()), (2, 1));
+        assert_eq!(res.ores.len(), 2);
+        tool.tab = Tab::Fits;
+        tool.sel = Some(1);
+        frame(vec![], &mut tool, &mut sh);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1029,7 +1045,7 @@ mod tests {
     fn burst_limits_are_flagged() {
         let d = data();
         let r = eft::read(&d, PORPOISE).unwrap();
-        let mut f = SavedFit { id: 1, name: r.name, fit: r.fit, cargo: r.cargo, role: None };
+        let mut f = SavedFit { id: 1, name: r.name, fit: r.fit, role: None };
         assert!(limits(&d, &f).is_empty(), "2 bursts on a Porpoise with a Command Processor rig all run");
         let burst = d.type_by_name("Mining Foreman Burst II").unwrap();
         f.fit.modules.push(Module::new(burst));

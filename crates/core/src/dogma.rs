@@ -1404,10 +1404,18 @@ mod tests {
             "Miasmos",
             "Orca",
             "Celadon Mykoserocin",
+            "Coherent Asteroid Mining Crystal Type A II",
+            "Coherent Asteroid Mining Crystal Type B II",
+            "Mining Equipment Preservation Charge",
+            "Mining Laser Efficiency Charge",
+            "Jaspet",
+            "Jaspet II-Grade",
+            "Omber",
+            "Omber II-Grade",
         ];
         let mut keep: HashSet<u32> = names.iter().map(|n| full.type_by_name(n).unwrap_or_else(|| panic!("{n}"))).collect();
         keep.extend(full.skills());
-        for raw in ["Veldspar", "Blue Ice", "Celadon Mykoserocin"].map(|n| full.type_by_name(n).unwrap()) {
+        for raw in ["Veldspar", "Blue Ice", "Celadon Mykoserocin", "Jaspet", "Jaspet II-Grade", "Omber", "Omber II-Grade"].map(|n| full.type_by_name(n).unwrap()) {
             keep.insert(full.compressed[&raw]);
         }
         let mut d = DogmaData { attrs: full.attrs.clone(), buffs: full.buffs.clone(), categories: full.categories.clone(), groups: full.groups.clone(), ..Default::default() };

@@ -42,11 +42,17 @@ pub struct Ship {
     /// Working values typed over: (chip key, value).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overrides: Vec<(String, f64)>,
+    /// Crystal tech and type this pilot runs (per ship: skills differ).
+    #[serde(default)]
+    pub crystal: fits::Crystal,
+    /// Burst charges chosen on the card: (module index, charge); others keep the fit's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub charges: Vec<(usize, u32)>,
 }
 
 impl Ship {
     pub fn new(id: u64, pilot: PilotRef, c: i32, r: i32) -> Self {
-        Ship { id, pilot, fit: None, c, r, core: None, holds: None, bursts_off: vec![], overrides: vec![] }
+        Ship { id, pilot, fit: None, c, r, core: None, holds: None, bursts_off: vec![], overrides: vec![], crystal: fits::Crystal::default(), charges: vec![] }
     }
 
     fn overridden(&self, key: &str) -> Option<f64> {
@@ -156,41 +162,24 @@ fn is_core(d: &DogmaData, type_id: u32) -> bool {
     d.name(type_id).contains("Industrial Core")
 }
 
-/// A crystal-like charge's targets include `target`.
-fn charge_mines(d: &DogmaData, charge: u32, target: u32) -> bool {
-    d.base(charge, "specializationAsteroidTypeList").and_then(|l| d.type_lists.get(&(l as u32))).is_some_and(|l| l.types.contains(&target))
-}
-
-/// The fit as it flies in this fleet: core on/off, bursts chosen and loaded from cargo, the best crystal for the target.
+/// The fit as it flies in this fleet: core on/off, bursts chosen with the ship's charges, and the
+/// ship's crystal choice made for the target. Charges are assumed to be stocked.
 pub fn prepared(d: &DogmaData, saved: &SavedFit, ship: &Ship, target: Option<u32>) -> Fit {
     let mut fit = saved.fit.clone();
-    let mut used_charges: Vec<u32> = fit.modules.iter().filter_map(|m| m.charge).collect();
+    // fits saved before charges were chosen: give bursts their charges now
+    fits::settle(d, &mut fit);
     for (i, m) in fit.modules.iter_mut().enumerate() {
         if is_core(d, m.type_id) {
             m.active = ship.core.unwrap_or(true);
         }
         if fits::is_mining_burst(d, m.type_id) {
             m.active = m.active && !ship.bursts_off.contains(&i);
-            if m.charge.is_none() {
-                // EFT keeps burst charges in cargo: load a different one in each burst
-                let ok = d.charges_for(m.type_id);
-                if let Some((c, _)) = saved.cargo.iter().find(|(c, _)| ok.contains(c) && !used_charges.contains(c)) {
-                    m.charge = Some(*c);
-                    used_charges.push(*c);
-                }
+            if let Some((_, c)) = ship.charges.iter().find(|(k, _)| *k == i) {
+                m.charge = Some(*c);
             }
-            continue;
-        }
-        let ok = d.charges_for(m.type_id);
-        if d.base(m.type_id, "miningAmount").is_some() && !ok.is_empty() {
-            // crystals: only one made for the target counts (the game won't mine with the wrong one)
-            let candidates = m.charge.into_iter().chain(saved.cargo.iter().map(|(c, _)| *c)).filter(|c| ok.contains(c));
-            m.charge = target.and_then(|t| {
-                candidates.filter(|&c| charge_mines(d, c, t)).max_by(|a, b| {
-                    let y = |c: u32| d.base(c, "specializationAsteroidYieldMultiplier").unwrap_or(1.0);
-                    y(*a).total_cmp(&y(*b))
-                })
-            });
+        } else if fits::takes_crystals(d, m.type_id) {
+            // only a crystal made for the target counts (the game won't mine with the wrong one)
+            m.charge = target.and_then(|t| fits::crystal_for(d, m.type_id, t, ship.crystal));
         }
     }
     fit
@@ -214,6 +203,16 @@ pub struct Rate {
 }
 
 impl Rate {
+    /// m³ per hour taken from the rock (no crit bonus: that ore doesn't come from the rock).
+    pub fn mined_per_hour(&self) -> f64 {
+        if self.cycle <= 0.0 { 0.0 } else { self.amount * 3600.0 / self.cycle }
+    }
+
+    /// m³ per hour lost from the rock to residue.
+    pub fn wasted_per_hour(&self) -> f64 {
+        self.mined_per_hour() * self.residue_chance * self.residue_mult
+    }
+
     /// m³ per hour, with the expected crit bonus.
     pub fn per_hour(&self) -> f64 {
         if self.cycle <= 0.0 {
@@ -250,6 +249,8 @@ pub struct ShipResult {
     pub holds: Vec<(&'static str, f64, bool)>,
     /// Hours to fill: (with compression if on, without).
     pub fill: Option<(f64, f64)>,
+    /// A booster's fleet hangar and ore hold (with its pilot): where most fleets keep their ore.
+    pub storage: Vec<(&'static str, f64)>,
     pub amount_chips: Vec<Chip>,
     pub cycle_chips: Vec<Chip>,
     /// Skills not synced for this character: worked out with none.
@@ -376,6 +377,9 @@ pub fn work(d: &DogmaData, fleet: &Fleet, library: &[SavedFit], pilot: &dyn Fn(P
                 r.cycle_chips = cy;
             }
             r.m3h = r.rates.iter().map(Rate::per_hour).sum();
+        }
+        if roles[i] == Some(Role::Booster) {
+            r.storage = fits::holds_for(d, fit, p).into_iter().filter(|(l, _)| *l != "Cargo hold").collect();
         }
         if roles[i] == Some(Role::Hauler) {
             let h = fits::holds_for(d, fit, p);
@@ -545,7 +549,7 @@ mod tests {
 
     fn saved(d: &DogmaData, id: u64, text: &str) -> SavedFit {
         let r = eft::read(d, text).unwrap();
-        SavedFit { id, name: r.name, fit: r.fit, cargo: r.cargo, role: None }
+        SavedFit { id, name: r.name, fit: r.fit, role: None }
     }
 
     fn pilot(d: &DogmaData, levels: &[(&str, u8)]) -> Pilot {
@@ -597,6 +601,22 @@ mod tests {
     }
 
     #[test]
+    fn the_crystal_choice_counts() {
+        let d = data();
+        let lib = vec![saved(&d, 1, METEOR_GNASHER)];
+        let mut f = one(&d, 1, "Kernite");
+        assert_eq!(f.ships[0].crystal, fits::Crystal { tech: 1, kind: 'A' }, "ships start at I / A");
+        f.ships[0].crystal = fits::Crystal { tech: 2, kind: 'B' };
+        let p = gnasher_pilot(&d);
+        let r = work(&d, &f, &lib, &|_| Some(p.clone()), Some(1));
+        assert_eq!(r.ships[0].rates[0].charge, d.type_by_name("Coherent Asteroid Mining Crystal Type B II"));
+        // Veldspar: only Simple Type A I is in the test data, so the closest made for it
+        f.target = d.type_by_name("Veldspar");
+        let r = work(&d, &f, &lib, &|_| Some(p.clone()), Some(1));
+        assert_eq!(r.ships[0].rates[0].charge, d.type_by_name("Simple Asteroid Mining Crystal Type A I"));
+    }
+
+    #[test]
     fn working_multiplies_out() {
         let d = data();
         let lib = vec![saved(&d, 1, METEOR_GNASHER)];
@@ -638,7 +658,7 @@ mod tests {
         let pf = |p: PilotRef| Some(if p == PilotRef::AllV { gp.clone() } else { bp.clone() });
         let r = work(&d, &f, &lib, &pf, Some(1));
         assert_eq!(r.boosters, vec![1]);
-        // validation 2: burst charges loaded from cargo; 33.7 s → 23.4 s
+        // validation 2: bursts get their charges (Optimization, Field Enhancement); 33.7 s → 23.4 s
         assert!(close(r.ships[0].rates[0].cycle, 23.4, 0.05), "{}", r.ships[0].rates[0].cycle);
         assert!(r.buffs.iter().any(|(n, v)| n.contains("Field Enhancement") && close(*v, 81.0, 1e-6)), "{:?}", r.buffs);
         assert_eq!(r.ships[1].bursts, vec![(6, true), (7, true)]);
@@ -646,10 +666,15 @@ mod tests {
         let drones: Vec<&Rate> = r.ships[1].rates.iter().filter(|x| x.drone).collect();
         assert_eq!(drones.len(), 5);
         assert!(close(drones[0].amount, 108.41, 0.01), "{}", drones[0].amount);
-        // switch a burst off: the range boost goes
-        f.ships[1].bursts_off = vec![6];
+        // the first burst gets Laser Optimization, the second Field Enhancement: switch that off and the range boost goes
+        f.ships[1].bursts_off = vec![7];
         let r = work(&d, &f, &lib, &pf, Some(1));
         assert!(!r.buffs.iter().any(|(n, _)| n.contains("Field Enhancement")), "{:?}", r.buffs);
+        // a charge chosen on the card: the first burst runs Field Enhancement instead
+        f.ships[1].charges = vec![(6, d.type_by_name("Mining Laser Field Enhancement Charge").unwrap())];
+        let r = work(&d, &f, &lib, &pf, Some(1));
+        assert!(r.buffs.iter().any(|(n, _)| n.contains("Field Enhancement")), "{:?}", r.buffs);
+        assert!(!r.buffs.iter().any(|(n, _)| n.contains("Optimization")), "{:?}", r.buffs);
     }
 
     #[test]
@@ -657,7 +682,7 @@ mod tests {
         let d = data();
         let scoop = d.type_by_name("Gas Cloud Scoop I").unwrap();
         let fit = Fit { ship: d.type_by_name("Pioneer").unwrap(), modules: vec![tetherworks_core::dogma::Module::new(scoop); 3], ..Default::default() };
-        let lib = vec![SavedFit { id: 1, name: "Gas Ranger".into(), fit, cargo: vec![], role: None }];
+        let lib = vec![SavedFit { id: 1, name: "Gas Ranger".into(), fit, role: None }];
         let p = pilot(&d, &[("Mining Destroyer", 2), ("Gas Cloud Harvesting", 1)]);
         let r = work(&d, &one(&d, 1, "Celadon Mykoserocin"), &lib, &|_| Some(p.clone()), Some(1));
         let s = &r.ships[0];

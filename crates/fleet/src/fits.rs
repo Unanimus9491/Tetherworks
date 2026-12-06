@@ -32,12 +32,89 @@ pub struct SavedFit {
     pub id: u64,
     pub name: String,
     pub fit: Fit,
-    /// (type, count): crystals and burst charges to pick from, and anything else carried.
-    #[serde(default)]
-    pub cargo: Vec<(u32, u32)>,
     /// Chosen on the Fits screen; None = use the detected role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<Role>,
+}
+
+/// Which crystal a ship runs: tech I or II, type A, B or C, chosen per ship on the fleet board (pilots'
+/// skills differ). The planner loads the one made for the ore being mined (charges are assumed stocked).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Crystal {
+    pub tech: u8,
+    pub kind: char,
+}
+
+impl Default for Crystal {
+    fn default() -> Self {
+        Crystal { tech: 1, kind: 'A' }
+    }
+}
+
+impl Crystal {
+    /// Read from a crystal's name: "Coherent Asteroid Mining Crystal Type B II" → II / B.
+    pub fn of(d: &DogmaData, charge: u32) -> Option<Crystal> {
+        let name = d.name(charge);
+        let kind = name.split("Type ").nth(1).and_then(|t| t.chars().next()).filter(|c| matches!(c, 'A' | 'B' | 'C'))?;
+        Some(Crystal { tech: if name.ends_with(" II") { 2 } else { 1 }, kind })
+    }
+
+    pub fn label(self) -> String {
+        format!("{} / {}", if self.tech == 2 { "II" } else { "I" }, self.kind)
+    }
+}
+
+/// A charge is a crystal: it says which ores it's made for.
+pub fn is_crystal(d: &DogmaData, charge: u32) -> bool {
+    d.base(charge, "specializationAsteroidTypeList").is_some()
+}
+
+/// A mining module that loads crystals (strip miners, Modulated miners…).
+pub fn takes_crystals(d: &DogmaData, module: u32) -> bool {
+    d.charges_for(module).iter().any(|&c| is_crystal(d, c))
+}
+
+/// The crystal a module loads for an ore, closest to the choice: same tech and type, else same type,
+/// else any made for the ore. None if no crystal suits the ore.
+pub fn crystal_for(d: &DogmaData, module: u32, ore: u32, choice: Crystal) -> Option<u32> {
+    let suits: Vec<(u32, Option<Crystal>)> = d
+        .charges_for(module)
+        .into_iter()
+        .filter(|&c| d.base(c, "specializationAsteroidTypeList").and_then(|l| d.type_lists.get(&(l as u32))).is_some_and(|l| l.types.contains(&ore)))
+        .map(|c| (c, Crystal::of(d, c)))
+        .collect();
+    suits
+        .iter()
+        .find(|(_, k)| *k == Some(choice))
+        .or_else(|| suits.iter().find(|(_, k)| k.is_some_and(|k| k.kind == choice.kind)))
+        .or_else(|| suits.first())
+        .map(|(c, _)| *c)
+}
+
+/// Burst charges in the order bursts get them when none is chosen.
+const BURST_ORDER: [&str; 3] = ["Optimization", "Field Enhancement", "Preservation"];
+
+/// Gives each mining burst without a charge a different one (Laser Optimization, then Field
+/// Enhancement, then Equipment Preservation) and takes loaded crystals off their modules: crystals and
+/// burst charges are chosen per ship on the fleet board; these are the starting choices.
+pub fn settle(d: &DogmaData, fit: &mut Fit) {
+    for m in &mut fit.modules {
+        if m.charge.is_some_and(|c| is_crystal(d, c)) {
+            m.charge = None;
+        }
+    }
+    let mut used: Vec<u32> = fit.modules.iter().filter(|m| is_mining_burst(d, m.type_id)).filter_map(|m| m.charge).collect();
+    for m in &mut fit.modules {
+        if !is_mining_burst(d, m.type_id) || m.charge.is_some() {
+            continue;
+        }
+        let mut options = d.charges_for(m.type_id);
+        options.sort_by_key(|&c| BURST_ORDER.iter().position(|w| d.name(c).contains(w)).unwrap_or(BURST_ORDER.len()));
+        if let Some(&c) = options.iter().find(|c| !used.contains(c)) {
+            m.charge = Some(c);
+            used.push(c);
+        }
+    }
 }
 
 /// What a module is to the planner, if anything. Shown as a gold tag on the Fits screen.
@@ -173,7 +250,7 @@ mod tests {
     #[test]
     fn the_chosen_role_wins() {
         let d = data();
-        let mut f = SavedFit { id: 1, name: "Roid Command".into(), fit: fit(&d, PORPOISE), cargo: vec![], role: None };
+        let mut f = SavedFit { id: 1, name: "Roid Command".into(), fit: fit(&d, PORPOISE), role: None };
         assert_eq!(f.role(&d), Role::Booster);
         f.role = Some(Role::Hauler);
         assert_eq!(f.role(&d), Role::Hauler);
@@ -201,7 +278,7 @@ mod tests {
     #[test]
     fn library_round_trips() {
         let d = data();
-        let v = vec![SavedFit { id: 7, name: "Dark Star".into(), fit: fit(&d, DARK_STAR), cargo: vec![(1, 2)], role: Some(Role::Hauler) }];
+        let v = vec![SavedFit { id: 7, name: "Dark Star".into(), fit: fit(&d, DARK_STAR), role: Some(Role::Hauler) }];
         let back: Vec<SavedFit> = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
         assert_eq!(back, v);
     }

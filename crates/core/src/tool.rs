@@ -56,16 +56,37 @@ pub trait Tool {
     }
     /// Save the tool's data now (closing, or about to update).
     fn save(&mut self) {}
-    /// Finished and released. A tool still being built returns false: it ships in releases but only
-    /// opens for the developer (see [`usable`]); everyone else sees it as "Under construction".
-    fn ready(&self) -> bool {
-        true
+    /// Where the tool is in its life (see [`Stage`]). New tools start In development.
+    fn stage(&self) -> Stage {
+        Stage::Released
     }
     /// A request handed over by another tool (see [`Request::target`]). The shell has already
     /// switched to this tool; `from` is the ID of the tool that sent it.
     fn receive(&mut self, _r: Request, _from: Option<&'static str>, _sh: &mut Shared) {}
     /// Something to draw over everything (the tool's dialogs). Only called while it's showing.
     fn dialogs(&mut self, _ctx: &egui::Context, _sh: &mut Shared) {}
+}
+
+/// How far along a tool is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    /// Being built: only the developer can open it (its hub tile says DEV); everyone else sees "Coming soon".
+    InDevelopment,
+    /// Works and is open to everyone, with a BETA chip on its tile and a Beta pill by its title while
+    /// it's smoothed out.
+    Beta,
+    Released,
+}
+
+impl Stage {
+    fn from_key(s: &str) -> Option<Stage> {
+        match s {
+            "dev" => Some(Stage::InDevelopment),
+            "beta" => Some(Stage::Beta),
+            "released" => Some(Stage::Released),
+            _ => None,
+        }
+    }
 }
 
 /// The EVE character whose login unlocks tools that aren't ready yet.
@@ -77,21 +98,27 @@ pub fn is_developer(sh: &Shared) -> bool {
     sh.accounts.iter().any(|a| a.name.eq_ignore_ascii_case(DEVELOPER))
 }
 
-/// The tool is ready for everyone. (Screenshot runs can treat one as unfinished with
-/// BPO_TEST_UNREADY=<tool id>.)
-fn released(tool: &dyn Tool, sh: &Shared) -> bool {
-    tool.ready() && !(sh.test && std::env::var("BPO_TEST_UNREADY").is_ok_and(|v| v == tool.id()))
+/// The tool's stage. (Screenshot runs can force one with BPO_TEST_STAGE=<tool id>:<dev|beta|released>.)
+pub fn stage(tool: &dyn Tool, sh: &Shared) -> Stage {
+    if sh.test
+        && let Ok(v) = std::env::var("BPO_TEST_STAGE")
+        && let Some((id, s)) = v.split_once(':')
+        && id == tool.id()
+        && let Some(s) = Stage::from_key(s)
+    {
+        return s;
+    }
+    tool.stage()
 }
 
-/// Whether `tool` can be opened: it's ready, or the developer is logged in.
+/// Whether `tool` can be opened: it's out (Beta or Released), or the developer is logged in.
 pub fn usable(tool: &dyn Tool, sh: &Shared) -> bool {
-    released(tool, sh) || is_developer(sh)
+    stage(tool, sh) != Stage::InDevelopment || is_developer(sh)
 }
 
-/// The tool isn't ready and is only open because the developer is logged in (the hub still shows
-/// it as "Under construction", but lets the developer click through).
+/// The tool is in development and only open because the developer is logged in (its hub tile says DEV).
 pub fn dev_only(tool: &dyn Tool, sh: &Shared) -> bool {
-    !released(tool, sh) && is_developer(sh)
+    stage(tool, sh) == Stage::InDevelopment && is_developer(sh)
 }
 
 /// Line-art icons the hub draws for tool tiles.

@@ -37,7 +37,7 @@ pub(crate) enum Drag {
 /// A chip being typed over: (ship, chip key, value).
 pub(crate) type Editing = (u64, String, f64);
 
-fn hm(hours: f64) -> String {
+pub(crate) fn hm(hours: f64) -> String {
     let m = (hours * 60.0).round() as u64;
     if m >= 60 { format!("{}h {:02}m", m / 60, m % 60) } else { format!("{m}m") }
 }
@@ -130,25 +130,22 @@ impl FleetTool {
     /// The fleet worked out, cached until something that changes the numbers changes.
     fn result(&mut self, d: &DogmaData, sh: &Shared, fi: usize) -> FleetResult {
         let f = &self.fleets[fi];
-        let key = {
-            let ships: Vec<_> = f.ships.iter().map(|s| (s.id, s.pilot, s.fit, s.core, &s.holds, &s.bursts_off, &s.overrides)).collect();
-            format!("{}|{:?}|{}|{:?}|{}|{}|{:?}", f.id, f.target, f.compress, ships, self.fits_gen, std::sync::Arc::as_ptr(&sh.skills) as usize, self.ship_sel)
-        };
+        let key = format!("{}|{:?}|{:?}", self.fleet_key(sh, f), f.target, self.ship_sel);
         if let Some((k, r)) = &self.cache
             && *k == key
         {
             return r.clone();
         }
-        let skills = sh.skills.clone();
-        let pilot = |p: PilotRef| -> Option<Pilot> {
-            match p {
-                PilotRef::AllV => Some(d.pilot_all(5)),
-                PilotRef::Character(id) => skills.get(&id).map(|s| Pilot { skills: s.levels.iter().map(|(k, v)| (*k, *v)).collect() }),
-            }
-        };
+        let pilot = pilots(d, sh);
         let r = fleets::work(d, f, &self.fits, &pilot, self.ship_sel);
         self.cache = Some((key, r.clone()));
         r
+    }
+
+    /// Everything about a fleet that changes its numbers (not where its ships sit, nor its target).
+    pub(crate) fn fleet_key(&self, sh: &Shared, f: &Fleet) -> String {
+        let ships: Vec<_> = f.ships.iter().map(|s| (s.id, s.pilot, s.fit, s.core, &s.holds, &s.bursts_off, &s.overrides, s.crystal, &s.charges)).collect();
+        format!("{}|{}|{:?}|{}|{}", f.id, f.compress, ships, self.fits_gen, std::sync::Arc::as_ptr(&sh.skills) as usize)
     }
 
     pub(crate) fn new_fleet(&mut self) {
@@ -794,6 +791,33 @@ impl FleetTool {
         if k >= self.fleets[fi].ships.len() || self.fleets[fi].ships[k].id != ship.id {
             return; // removed
         }
+        // crystals: per ship, since pilots' skills differ
+        if r.fit.as_ref().is_some_and(|f| f.modules.iter().any(|m| crate::fits::takes_crystals(d, m.type_id))) {
+            let mut c = ship.crystal;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Crystal").font(font_bold(12.0)).color(GOLD_PALE));
+                for (t, label) in [(1u8, "I"), (2, "II")] {
+                    if shaped_button(ui, label, c.tech == t, 24.0).clicked() {
+                        c.tech = t;
+                    }
+                }
+                ui.add_space(6.0);
+                for kind in ['A', 'B', 'C'] {
+                    if shaped_button(ui, &kind.to_string(), c.kind == kind, 24.0).clicked() {
+                        c.kind = kind;
+                    }
+                }
+            });
+            if let Some(ch) = r.rates.iter().find_map(|x| x.charge) {
+                ui.label(RichText::new(d.name(ch)).font(font(11.5)).color(MUTED));
+            } else if res.units_h.is_none() {
+                ui.label(RichText::new("Pick what the fleet mines to load the crystal for it").font(font(11.5)).color(MUTED));
+            }
+            if c != ship.crystal {
+                self.fleets[fi].ships[k].crystal = c;
+                self.fleets_changed = true;
+            }
+        }
         // industrial core and bursts
         if r.has_core {
             let mut on = ship.core.unwrap_or(true);
@@ -807,24 +831,42 @@ impl FleetTool {
             let fitted_on = r.bursts.iter().filter(|(i, _)| !ship.bursts_off.contains(i)).count();
             let running = r.bursts.iter().filter(|(_, on)| *on).count();
             ui.label(RichText::new("Bursts").font(font_bold(12.0)).color(GOLD_PALE));
+            let short = |c: u32| d.name(c).replace("Mining Laser ", "").replace("Mining ", "").replace(" Charge", "");
             for (i, on) in &r.bursts {
                 let m = &fit.modules[*i];
-                let charge = m.charge.map_or("no charge in cargo".to_string(), |c| d.name(c).replace("Mining Laser ", "").replace(" Charge", ""));
                 let mut use_it = !ship.bursts_off.contains(i);
-                let text = RichText::new(format!("{charge}{}", if use_it && !on { " (can't run)" } else { "" })).font(font(12.0)).color(if *on {
-                    TEXT
-                } else {
-                    MUTED
-                });
-                if ui.checkbox(&mut use_it, text).changed() {
-                    let s = &mut self.fleets[fi].ships[k];
-                    if use_it {
-                        s.bursts_off.retain(|x| x != i);
-                    } else {
-                        s.bursts_off.push(*i);
+                ui.horizontal(|ui| {
+                    let tip = if use_it && !on { "Can't run: over the hull's limit" } else { "Count this burst" };
+                    if ui.checkbox(&mut use_it, "").on_hover_text(tip).changed() {
+                        let s = &mut self.fleets[fi].ships[k];
+                        if use_it {
+                            s.bursts_off.retain(|x| x != i);
+                        } else {
+                            s.bursts_off.push(*i);
+                        }
+                        self.fleets_changed = true;
                     }
-                    self.fleets_changed = true;
-                }
+                    // the charge it runs: chosen here, per ship
+                    let mut pick = m.charge;
+                    let shown = m.charge.map_or("no charge".to_string(), short);
+                    let col = if *on { TEXT } else { MUTED };
+                    egui::ComboBox::from_id_salt(("fleet_burst_charge", ship.id, *i))
+                        .width(ui.available_width() - 8.0)
+                        .selected_text(RichText::new(format!("{shown}{}", if use_it && !on { " (can't run)" } else { "" })).font(font(12.0)).color(col))
+                        .show_ui(ui, |ui| {
+                            for c in d.charges_for(m.type_id) {
+                                ui.selectable_value(&mut pick, Some(c), short(c));
+                            }
+                        });
+                    if pick != m.charge
+                        && let Some(c) = pick
+                    {
+                        let s = &mut self.fleets[fi].ships[k];
+                        s.charges.retain(|(x, _)| x != i);
+                        s.charges.push((*i, c));
+                        self.fleets_changed = true;
+                    }
+                });
             }
             if running < fitted_on {
                 ui.label(
@@ -1081,7 +1123,16 @@ impl FleetTool {
                 if guards == 0 { "None on the board.".to_string() } else { format!("{guards} on the board. Planning only: guards don't change the output.") };
             ui.label(RichText::new(t).color(MUTED));
         });
-        ui.label(RichText::new("Clear a site comes next: paste a survey scan to see how long this fleet takes.").font(font(11.5)).color(MUTED));
+        self.site_link(ui, sh, d, fi);
+    }
+}
+
+/// Each pilot's skills: a character's synced ones (None if not synced), or all V.
+pub(crate) fn pilots<'a>(d: &'a DogmaData, sh: &Shared) -> impl Fn(PilotRef) -> Option<Pilot> + 'a {
+    let skills = sh.skills.clone();
+    move |p: PilotRef| match p {
+        PilotRef::AllV => Some(d.pilot_all(5)),
+        PilotRef::Character(id) => skills.get(&id).map(|s| Pilot { skills: s.levels.iter().map(|(k, v)| (*k, *v)).collect() }),
     }
 }
 
@@ -1167,7 +1218,7 @@ fn dashed_row(ui: &mut Ui, text: &str) -> egui::Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn panel(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+pub(crate) fn panel(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     egui::Frame::new().fill(CHARCOAL).stroke(Stroke::new(1.0, BORDER)).corner_radius(12).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         body(ui);
@@ -1175,7 +1226,7 @@ fn panel(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     ui.add_space(10.0);
 }
 
-fn row(ui: &mut Ui, left: &str, right: &str, col: Color32) {
+pub(crate) fn row(ui: &mut Ui, left: &str, right: &str, col: Color32) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(left).color(MUTED));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
