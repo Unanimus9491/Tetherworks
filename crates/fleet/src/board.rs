@@ -8,7 +8,8 @@ use tetherworks_core::theme::*;
 use tetherworks_core::widgets::*;
 
 use crate::fits::Role;
-use crate::fleets::{self, Fleet, FleetResult, Kind, PilotRef, Ship, ShipResult};
+use crate::fleets::{self, Fleet, FleetResult, Kind, Missing, PilotRef, Ship, ShipResult};
+use crate::pilots::Hypo;
 use crate::{FleetTool, role_colour};
 
 /// A grid cell: room for a ship and its two label lines, so nothing overlaps.
@@ -120,12 +121,6 @@ impl FleetTool {
         self.fleet_sel.and_then(|id| self.fleets.iter().position(|f| f.id == id))
     }
 
-    fn pilot_name(sh: &Shared, p: PilotRef) -> String {
-        match p {
-            PilotRef::AllV => "All V pilot".into(),
-            PilotRef::Character(id) => sh.accounts.iter().find(|a| a.character_id == id).map_or_else(|| "Unknown character".into(), |a| a.name.clone()),
-        }
-    }
 
     /// The fleet worked out, cached until something that changes the numbers changes.
     fn result(&mut self, d: &DogmaData, sh: &Shared, fi: usize) -> FleetResult {
@@ -136,7 +131,7 @@ impl FleetTool {
         {
             return r.clone();
         }
-        let pilot = pilots(d, sh);
+        let pilot = pilots(d, sh, &self.hypos);
         let r = fleets::work(d, f, &self.fits, &pilot, self.ship_sel);
         self.cache = Some((key, r.clone()));
         r
@@ -145,7 +140,7 @@ impl FleetTool {
     /// Everything about a fleet that changes its numbers (not where its ships sit, nor its target).
     pub(crate) fn fleet_key(&self, sh: &Shared, f: &Fleet) -> String {
         let ships: Vec<_> = f.ships.iter().map(|s| (s.id, s.pilot, s.fit, s.core, &s.holds, &s.bursts_off, &s.overrides, s.crystal, &s.charges)).collect();
-        format!("{}|{}|{:?}|{}|{}", f.id, f.compress, ships, self.fits_gen, std::sync::Arc::as_ptr(&sh.skills) as usize)
+        format!("{}|{}|{:?}|{}|{}|{}", f.id, f.compress, ships, self.fits_gen, self.hypos_gen, std::sync::Arc::as_ptr(&sh.skills) as usize)
     }
 
     pub(crate) fn new_fleet(&mut self) {
@@ -182,11 +177,27 @@ impl FleetTool {
         if self.fleet_index().is_none() {
             self.fleet_sel = self.fleets.first().map(|f| f.id);
         }
+        // pilots in the open fleet who lack skills for their fit
+        let warns: Vec<(PilotRef, Vec<Missing>)> = match self.fleet_index() {
+            Some(fi) => {
+                let r = self.result(d, sh, fi);
+                let mut w: Vec<(PilotRef, Vec<Missing>)> = vec![];
+                for (s, x) in self.fleets[fi].ships.iter().zip(&r.ships).filter(|(_, x)| !x.missing.is_empty()) {
+                    match w.iter_mut().find(|(p, _)| *p == s.pilot) {
+                        // a hypothetical pilot flying several fits: every skill they lack
+                        Some((_, m)) => fleets::merge_missing(m, &x.missing),
+                        None => w.push((s.pilot, x.missing.clone())),
+                    }
+                }
+                w
+            }
+            None => vec![],
+        };
         let h = ui.available_height();
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(vec2(SIDEBAR_W, h), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(SIDEBAR_W);
-                egui::ScrollArea::vertical().id_salt("fleet_sidebar").auto_shrink([false, false]).show(ui, |ui| self.sidebar(ui, sh));
+                egui::ScrollArea::vertical().id_salt("fleet_sidebar").auto_shrink([false, false]).show(ui, |ui| self.sidebar(ui, sh, d, &warns));
             });
             ui.add_space(16.0);
             let Some(fi) = self.fleet_index() else {
@@ -220,6 +231,7 @@ impl FleetTool {
                 egui::ScrollArea::vertical().id_salt("fleet_totals").auto_shrink([false, false]).show(ui, |ui| self.totals(ui, sh, d, fi, &res));
             });
         });
+        self.pilot_dialog(ui, sh, d);
         // a drag that ended anywhere is over
         if self.drag.is_some() && ui.input(|i| i.pointer.any_released()) {
             self.drag = None;
@@ -228,7 +240,7 @@ impl FleetTool {
 
     // ------------------------------------------------------------------------------------ Sidebar
 
-    fn sidebar(&mut self, ui: &mut Ui, sh: &Shared) {
+    fn sidebar(&mut self, ui: &mut Ui, sh: &Shared, d: &DogmaData, warns: &[(PilotRef, Vec<Missing>)]) {
         ui.label(RichText::new("Saved fleets").font(font_bold(12.5)).color(MUTED));
         ui.add_space(4.0);
         let mut open = None;
@@ -267,7 +279,8 @@ impl FleetTool {
         ui.label(RichText::new("Drag a pilot into space, or click one and then the board. Their fit decides the role.").font(font(11.5)).color(MUTED));
         ui.add_space(6.0);
         let in_fleet: Vec<PilotRef> = self.fleet_index().map(|i| self.fleets[i].ships.iter().map(|s| s.pilot).collect()).unwrap_or_default();
-        let mut pilots: Vec<(PilotRef, String, String, Color32)> = sh
+        let has_fleet = self.fleet_index().is_some();
+        let chars: Vec<(PilotRef, String, String)> = sh
             .accounts
             .iter()
             .map(|a| {
@@ -279,44 +292,52 @@ impl FleetTool {
                 } else {
                     "Skills not synced yet"
                 };
-                (p, a.name.clone(), note.to_string(), GOLD)
+                (p, a.name.clone(), note.to_string())
             })
             .collect();
-        pilots.push((PilotRef::AllV, "All V pilot".into(), "Hypothetical · use any number".into(), SUCCESS));
-        let has_fleet = self.fleet_index().is_some();
-        for (p, name, note, dot) in pilots {
-            let picked = self.pick == Some(p);
-            let (r, resp) = ui.allocate_exact_size(vec2(SIDEBAR_W, 46.0), Sense::click_and_drag());
-            let pa = ui.painter();
-            let border = if picked {
-                GOLD
-            } else if resp.hovered() {
-                GOLD_PALE
-            } else {
-                BORDER
-            };
-            shape(pa, r, 8.0, CUT_SMALL, CHARCOAL, Stroke::new(1.0, border));
-            let c = pos2(r.left() + 24.0, r.center().y);
-            pa.circle_filled(c, 14.0, dot);
-            let initial = if p == PilotRef::AllV { "V".to_string() } else { name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default() };
-            pa.text(c, Align2::CENTER_CENTER, initial, font_bold(12.0), GROUND);
-            pa.text(pos2(r.left() + 46.0, r.top() + 15.0), Align2::LEFT_CENTER, elide(pa, &name, font_bold(13.0), SIDEBAR_W - 56.0), font_bold(13.0), TEXT);
-            pa.text(pos2(r.left() + 46.0, r.top() + 32.0), Align2::LEFT_CENTER, elide(pa, &note, font(11.5), SIDEBAR_W - 56.0), font(11.5), MUTED);
-            if !has_fleet {
+        for (p, name, note) in chars {
+            let initial = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+            self.pilot_chip(ui, d, warns, p, &name, &initial, &note, GOLD, has_fleet, false);
+        }
+        ui.add_space(12.0);
+        ui.label(RichText::new("Hypothetical pilots").font(font_bold(12.5)).color(MUTED));
+        ui.add_space(4.0);
+        let hypos: Vec<(u64, String, String, String)> = self.hypos.iter().map(|h| (h.id, h.name.clone(), h.initial(), h.note())).collect();
+        let mut act: Option<PilotAct> = None;
+        for (id, name, initial, note) in hypos {
+            let p = PilotRef::Hypo(id);
+            let renaming = self.renaming.as_ref().is_some_and(|(r, _)| *r == id);
+            let resp = self.pilot_chip(ui, d, warns, p, &name, &initial, &note, SUCCESS, has_fleet, renaming);
+            if renaming {
+                self.rename_box(ui, resp.rect);
                 continue;
             }
-            if resp.drag_started() {
-                self.drag = Some(Drag::Pilot(p));
+            if resp.double_clicked() {
+                self.renaming = Some((id, name.clone()));
                 self.pick = None;
             }
-            let resp = resp.on_hover_cursor(CursorIcon::Grab);
-            if resp.clicked() {
-                self.pick = if picked { None } else { Some(p) };
-            }
-            ui.add_space(4.0);
+            resp.context_menu(|ui| {
+                if ui.button("Rename…").clicked() {
+                    act = Some(PilotAct::Rename(id));
+                }
+                if ui.button("Edit skills…").clicked() {
+                    act = Some(PilotAct::Edit(id));
+                }
+                if ui.button("Duplicate").clicked() {
+                    act = Some(PilotAct::Duplicate(id));
+                }
+                ui.separator();
+                if ui.button(RichText::new("Delete").color(ATTENTION)).clicked() {
+                    act = Some(PilotAct::Delete(id));
+                }
+            });
         }
-        ui.add_space(6.0);
-        ui.label(RichText::new("Hypothetical pilots with your own skill levels come later.").font(font(11.0)).color(MISSING));
+        if dashed_row(ui, "+ Add hypothetical pilot").clicked() {
+            act = Some(PilotAct::Add);
+        }
+        if let Some(a) = act {
+            self.pilot_act(d, a);
+        }
     }
 
     // ------------------------------------------------------------------------------------- Header
@@ -376,8 +397,8 @@ impl FleetTool {
                 ui.add_space(6.0);
             }
             let hint = match (self.drag, self.pick) {
-                (Some(Drag::Pilot(p)), _) => Some(format!("Drop {} anywhere in space", Self::pilot_name_plain(p))),
-                (_, Some(p)) => Some(format!("Click anywhere in space to place {}", Self::pilot_name_plain(p))),
+                (Some(Drag::Pilot(p)), _) => Some(format!("Drop {} anywhere in space", self.pilot_name_plain(p))),
+                (_, Some(p)) => Some(format!("Click anywhere in space to place {}", self.pilot_name_plain(p))),
                 _ => None,
             };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match hint {
@@ -392,10 +413,146 @@ impl FleetTool {
         ui.add_space(6.0);
     }
 
-    fn pilot_name_plain(p: PilotRef) -> &'static str {
+    fn pilot_name_plain(&self, p: PilotRef) -> String {
         match p {
-            PilotRef::AllV => "an All V pilot",
-            PilotRef::Character(_) => "your character",
+            PilotRef::AllV => "an All V pilot".into(),
+            PilotRef::Character(_) => "your character".into(),
+            PilotRef::Hypo(_) => pilot_name(&[], &self.hypos, p),
+        }
+    }
+
+    /// A pilot card in the sidebar: drag it in, or click it and then the board. Shows the missing
+    /// skills warning when the pilot is in the open fleet and lacks skills for its fit.
+    #[allow(clippy::too_many_arguments)]
+    fn pilot_chip(
+        &mut self,
+        ui: &mut Ui,
+        d: &DogmaData,
+        warns: &[(PilotRef, Vec<Missing>)],
+        p: PilotRef,
+        name: &str,
+        initial: &str,
+        note: &str,
+        dot: Color32,
+        has_fleet: bool,
+        renaming: bool,
+    ) -> egui::Response {
+        let picked = self.pick == Some(p);
+        let (r, resp) = ui.allocate_exact_size(vec2(SIDEBAR_W, 46.0), Sense::click_and_drag());
+        let pa = ui.painter();
+        let border = if picked || renaming {
+            GOLD
+        } else if resp.hovered() {
+            GOLD_PALE
+        } else {
+            BORDER
+        };
+        shape(pa, r, 8.0, CUT_SMALL, CHARCOAL, Stroke::new(1.0, border));
+        let c = pos2(r.left() + 24.0, r.center().y);
+        pa.circle_filled(c, 14.0, dot);
+        pa.text(c, Align2::CENTER_CENTER, initial, font_bold(12.0), GROUND);
+        if !renaming {
+            pa.text(pos2(r.left() + 46.0, r.top() + 15.0), Align2::LEFT_CENTER, elide(pa, name, font_bold(13.0), SIDEBAR_W - 56.0), font_bold(13.0), TEXT);
+        }
+        let warn = warns.iter().find(|(w, _)| *w == p).map(|(_, m)| m);
+        match warn {
+            Some(m) => {
+                warn_badge(pa, c + vec2(10.5, -10.5), CHARCOAL);
+                let n = fleets::unusable(m);
+                let lead = "In this fleet · ";
+                let at = pos2(r.left() + 46.0, r.top() + 32.0);
+                let lw = pa.text(at, Align2::LEFT_CENTER, lead, font(11.5), MUTED).width();
+                let rest = format!("can't use {n} item{}", if n == 1 { "" } else { "s" });
+                pa.text(at + vec2(lw, 0.0), Align2::LEFT_CENTER, elide(pa, &rest, font(11.5), SIDEBAR_W - 56.0 - lw), font(11.5), ATTENTION);
+            }
+            None => {
+                pa.text(pos2(r.left() + 46.0, r.top() + 32.0), Align2::LEFT_CENTER, elide(pa, note, font(11.5), SIDEBAR_W - 56.0), font(11.5), MUTED);
+            }
+        }
+        let resp = match warn {
+            Some(m) if !renaming => resp.on_hover_ui(|ui| missing_tip(ui, d, name, m)),
+            _ => resp,
+        };
+        ui.add_space(4.0);
+        if !has_fleet || renaming {
+            return resp;
+        }
+        if resp.drag_started() {
+            self.drag = Some(Drag::Pilot(p));
+            self.pick = None;
+        }
+        let resp = resp.on_hover_cursor(CursorIcon::Grab);
+        if resp.clicked() {
+            self.pick = if picked { None } else { Some(p) };
+        }
+        resp
+    }
+
+    /// Typing over a pilot's name on its card: Enter or clicking away keeps a free name, Esc cancels.
+    fn rename_box(&mut self, ui: &mut Ui, chip: Rect) {
+        let Some((id, mut text)) = self.renaming.take() else { return };
+        let area = Rect::from_min_size(pos2(chip.left() + 44.0, chip.top() + 5.0), vec2(SIDEBAR_W - 54.0, 21.0));
+        let edit = egui::TextEdit::singleline(&mut text).font(font_bold(13.0)).margin(egui::Margin::symmetric(4, 1)).id(ui.scope_id().with(("fleet_rename", id)));
+        let r = ui.put(area, edit);
+        if !r.has_focus() && !r.lost_focus() {
+            r.request_focus();
+        }
+        let taken = crate::pilots::name_taken(&self.hypos, &text, Some(id));
+        if taken {
+            ui.painter().text(pos2(chip.left() + 46.0, chip.top() + 34.0), Align2::LEFT_CENTER, "Name already used", font(11.0), ATTENTION);
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        if r.lost_focus() {
+            if !taken && !text.trim().is_empty()
+                && let Some(h) = self.hypos.iter_mut().find(|h| h.id == id)
+            {
+                h.name = text.trim().to_string();
+                self.hypos_changed = true;
+            }
+            return;
+        }
+        self.renaming = Some((id, text));
+    }
+
+    fn pilot_act(&mut self, d: &DogmaData, a: PilotAct) {
+        use crate::pilots::{self, Hypo};
+        match a {
+            PilotAct::Add => {
+                let h = Hypo::new(pilots::next_id(&self.hypos), pilots::free_name(&self.hypos, "Pilot", true));
+                self.pilot_edit = Some(crate::pilot_editor::PilotEdit::new(&h, d, &self.fits));
+                self.hypos.push(h);
+                self.hypos_changed = true;
+            }
+            PilotAct::Rename(id) => {
+                self.renaming = self.hypos.iter().find(|h| h.id == id).map(|h| (id, h.name.clone()));
+            }
+            PilotAct::Edit(id) => {
+                if let Some(h) = self.hypos.iter().find(|h| h.id == id) {
+                    self.pilot_edit = Some(crate::pilot_editor::PilotEdit::new(h, d, &self.fits));
+                }
+            }
+            PilotAct::Duplicate(id) => {
+                if let Some(h) = self.hypos.iter().find(|h| h.id == id).cloned() {
+                    let name = pilots::free_name(&self.hypos, &format!("{} copy", h.name), false);
+                    let copy = Hypo { id: pilots::next_id(&self.hypos), name, levels: h.levels };
+                    self.hypos.push(copy);
+                    self.hypos_changed = true;
+                }
+            }
+            PilotAct::Delete(id) => {
+                let gone = pilots::delete(&mut self.hypos, id, &mut self.fleets);
+                if self.ship_sel.is_some_and(|s| gone.contains(&s)) {
+                    self.ship_sel = None;
+                    self.editing = None;
+                }
+                if self.pick == Some(PilotRef::Hypo(id)) {
+                    self.pick = None;
+                }
+                self.hypos_changed = true;
+                self.fleets_changed = true;
+            }
         }
     }
 
@@ -515,8 +672,11 @@ impl FleetTool {
             }
             let size = glyph_size(r.role) * if resp.hovered() { 1.08 } else { 1.0 };
             paint_glyph(&painter, at, r.role, size, r.role.is_some() && !moving);
+            if !r.missing.is_empty() && !moving {
+                warn_badge(&painter, at + vec2(15.0, -15.0), Color32::from_rgb(0x0f, 0x0e, 0x0d));
+            }
             let (sub, col) = Self::ship_line(d, r, res);
-            let name = Self::pilot_name(sh, s.pilot);
+            let name = pilot_name(&sh.accounts, &self.hypos, s.pilot);
             let full = format!("{name} · {sub}");
             label_pair(&painter, at + vec2(0.0, 30.0), &name, &sub, col);
             if resp.hovered()
@@ -672,7 +832,7 @@ impl FleetTool {
                 painter.circle_filled(b, 8.5, col);
                 painter.text(b, Align2::CENTER_CENTER, members.len().to_string(), font_bold(10.0), GROUND);
             }
-            let names: Vec<String> = members.iter().map(|&k| Self::pilot_name(sh, self.fleets[fi].ships[k].pilot)).collect();
+            let names: Vec<String> = members.iter().map(|&k| pilot_name(&sh.accounts, &self.hypos, self.fleets[fi].ships[k].pilot)).collect();
             let tip = if members.len() > 1 { format!("{} ships this way: {}", members.len(), names.join(", ")) } else { format!("Off the edge: {}", names[0]) };
             let resp = resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand);
             if resp.clicked() {
@@ -713,7 +873,7 @@ impl FleetTool {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new(Self::pilot_name(sh, ship.pilot)).font(font_bold(14.0)));
+                ui.label(RichText::new(pilot_name(&sh.accounts, &self.hypos, ship.pilot)).font(font_bold(14.0)));
                 let role = match r.role {
                     Some(ro) => format!("{} · from the fit", ro.label()),
                     None => "No fit yet".into(),
@@ -755,6 +915,9 @@ impl FleetTool {
         }
         if r.no_skills {
             ui.label(RichText::new("Skills not synced: worked out with none. Sync or log in again.").font(font(11.5)).color(ATTENTION));
+        }
+        if !r.missing.is_empty() {
+            missing_box(ui, d, &r.missing, sh.test);
         }
         // result line, Working, Remove
         let (line, col) = match r.role {
@@ -1060,7 +1223,7 @@ impl FleetTool {
                     .iter()
                     .map(|&b| {
                         let hull = res.ships[b].fit.as_ref().map_or_else(String::new, |f| d.name(f.ship));
-                        format!("{}'s {hull}", Self::pilot_name(sh, fleet_ships[b].pilot))
+                        format!("{}'s {hull}", pilot_name(&sh.accounts, &self.hypos, fleet_ships[b].pilot))
                     })
                     .collect();
                 ui.label(RichText::new(format!("From {} · the strongest of each applies", from.join(" and "))).font(font(12.0)).color(MUTED));
@@ -1079,7 +1242,7 @@ impl FleetTool {
                 any = true;
                 let hull = r.fit.as_ref().map_or_else(String::new, |f| d.name(f.ship));
                 let fill = r.fill.map_or("—".to_string(), |f| format!("full in {}", hm(f.0)));
-                row(ui, &format!("{} · {hull}", Self::pilot_name(sh, s.pilot)), &fill, role_colour(Role::Hauler));
+                row(ui, &format!("{} · {hull}", pilot_name(&sh.accounts, &self.hypos, s.pilot)), &fill, role_colour(Role::Hauler));
                 if let (Some((_, raw)), Some(_)) = (r.fill, res.compress) {
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         ui.label(RichText::new(format!("uncompressed: {}", hm(raw))).font(font(11.5)).color(MISSING));
@@ -1106,7 +1269,8 @@ impl FleetTool {
                     });
                 });
                 if let Some((_, by, m)) = res.compress {
-                    ui.label(RichText::new(format!("{}'s {}", Self::pilot_name(sh, fleet_ships[by].pilot), d.name(m))).font(font(11.5)).color(MUTED));
+                    let who = pilot_name(&sh.accounts, &self.hypos, fleet_ships[by].pilot);
+                    ui.label(RichText::new(format!("{who}'s {}", d.name(m))).font(font(11.5)).color(MUTED));
                 }
             } else if any && target.is_some() {
                 ui.label(
@@ -1127,13 +1291,34 @@ impl FleetTool {
     }
 }
 
-/// Each pilot's skills: a character's synced ones (None if not synced), or all V.
-pub(crate) fn pilots<'a>(d: &'a DogmaData, sh: &Shared) -> impl Fn(PilotRef) -> Option<Pilot> + 'a {
+/// Each pilot's skills: a character's synced ones (None if not synced), a hypothetical pilot's, or all V.
+pub(crate) fn pilots<'a>(d: &'a DogmaData, sh: &Shared, hypos: &[Hypo]) -> impl Fn(PilotRef) -> Option<Pilot> + 'a {
     let skills = sh.skills.clone();
+    let hypos = hypos.to_vec();
     move |p: PilotRef| match p {
         PilotRef::AllV => Some(d.pilot_all(5)),
+        PilotRef::Hypo(id) => Some(hypos.iter().find(|h| h.id == id).map_or_else(|| d.pilot_all(5), |h| h.pilot(d))),
         PilotRef::Character(id) => skills.get(&id).map(|s| Pilot { skills: s.levels.iter().map(|(k, v)| (*k, *v)).collect() }),
     }
+}
+
+/// A pilot's name: the character's, the hypothetical pilot's, or "All V pilot".
+pub(crate) fn pilot_name(accounts: &[tetherworks_core::esi::Account], hypos: &[Hypo], p: PilotRef) -> String {
+    match p {
+        PilotRef::AllV => crate::pilots::ALL_V_NAME.into(),
+        PilotRef::Hypo(id) => hypos.iter().find(|h| h.id == id).map_or_else(|| "Removed pilot".into(), |h| h.name.clone()),
+        PilotRef::Character(id) => accounts.iter().find(|a| a.character_id == id).map_or_else(|| "Unknown character".into(), |a| a.name.clone()),
+    }
+}
+
+/// What a pilot card's right-click menu (or + Add) asks for.
+#[derive(Clone, Copy, Debug)]
+enum PilotAct {
+    Add,
+    Rename(u64),
+    Edit(u64),
+    Duplicate(u64),
+    Delete(u64),
 }
 
 /// Where to pan so the fleet sits in the middle of the board.
@@ -1232,5 +1417,110 @@ pub(crate) fn row(ui: &mut Ui, left: &str, right: &str, col: Color32) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new(right).color(col));
         });
+    });
+}
+
+// ------------------------------------------------------------------- Missing skill requirements
+
+/// Darker terracotta ground for the requirements box and its hover.
+const WARN_BG: Color32 = Color32::from_rgb(0x2c, 0x1d, 0x19);
+const WARN_HOVER: Color32 = Color32::from_rgb(0x3a, 0x26, 0x22);
+const PILL_BG: Color32 = Color32::from_rgb(0x1d, 0x15, 0x13);
+/// Trained levels in a skill row (EVE's light grey squares).
+const TRAINED: Color32 = Color32::from_rgb(0xcf, 0xc8, 0xbe);
+const UNTRAINED_EDGE: Color32 = Color32::from_rgb(0x5a, 0x52, 0x49);
+
+/// The terracotta "!" on an avatar or a ship glyph; `ring` is the ground behind it.
+fn warn_badge(p: &egui::Painter, c: Pos2, ring: Color32) {
+    p.circle_filled(c, 8.0, ring);
+    p.circle_filled(c, 6.5, ATTENTION);
+    p.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, "!", font_bold(10.0), GROUND);
+}
+
+/// The "Missing requirements" pill.
+fn missing_pill(ui: &mut Ui) {
+    let g = ui.painter().layout_no_wrap("Missing requirements".into(), font_bold(11.0), ATTENTION);
+    let (r, _) = ui.allocate_exact_size(g.size() + vec2(16.0, 4.0), Sense::hover());
+    let p = ui.painter();
+    p.rect(r, r.height() / 2.0, PILL_BG, Stroke::new(1.0, ATTENTION.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+    p.galley(r.center() - g.size() / 2.0, g, ATTENTION);
+}
+
+/// One missing skill in EVE's style: five squares (grey = trained, terracotta = still needed,
+/// outlined = the rest) and the skill with the level needed. With `hover_bg` (the ship card) the row
+/// fills the width, lights up on hover, and a name too long for it fades out and slides on hover.
+/// Returns the row and whether its name is cut.
+fn skill_row(ui: &mut Ui, d: &DogmaData, m: &Missing, hover_bg: bool, test: bool) -> (egui::Response, bool) {
+    const SQ: f32 = 9.0;
+    const GAP: f32 = 2.0;
+    let label = format!("{} {}", d.name(m.skill), tetherworks_core::map::roman(m.need));
+    let g = ui.painter().layout_no_wrap(label.clone(), font(12.0), TRAINED);
+    let squares = 5.0 * SQ + 4.0 * GAP;
+    let w = if hover_bg { ui.available_width() } else { 4.0 + squares + 8.0 + g.size().x + 4.0 };
+    let (r, resp) = ui.allocate_exact_size(vec2(w, g.size().y.max(SQ) + 6.0), Sense::hover());
+    let p = ui.painter();
+    if hover_bg && resp.hovered() {
+        p.rect_filled(r, 5.0, WARN_HOVER);
+    }
+    for lvl in 1..=5u8 {
+        let x = r.left() + 4.0 + (lvl - 1) as f32 * (SQ + GAP);
+        let sq = Rect::from_min_size(pos2(x, r.center().y - SQ / 2.0), Vec2::splat(SQ));
+        if lvl <= m.has {
+            p.rect_filled(sq, 0.0, TRAINED);
+        } else if lvl <= m.need {
+            p.rect_filled(sq, 0.0, ATTENTION);
+        } else {
+            p.rect_stroke(sq, 0.0, Stroke::new(1.0, UNTRAINED_EDGE), egui::StrokeKind::Inside);
+        }
+    }
+    let text_left = r.left() + 4.0 + squares + 8.0;
+    if !hover_bg {
+        p.galley(pos2(text_left, r.center().y - g.size().y / 2.0), g, TRAINED);
+        return (resp, false);
+    }
+    let area = Rect::from_min_max(pos2(text_left, r.top()), pos2(r.right() - 4.0, r.bottom()));
+    let bg = if resp.hovered() { WARN_HOVER } else { WARN_BG };
+    let cut = marquee(ui, p, area, &label, font(12.0), TRAINED, bg, resp.hovered(), resp.id, test);
+    (resp, cut)
+}
+
+/// Hover over a pilot card: name and the pill on one line, then the skills (not what they're for).
+fn missing_tip(ui: &mut Ui, d: &DogmaData, name: &str, missing: &[Missing]) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(name).font(font_bold(13.0)).color(TEXT));
+        ui.add_space(4.0);
+        missing_pill(ui);
+    });
+    ui.add_space(2.0);
+    for m in missing {
+        skill_row(ui, d, m, false, false);
+    }
+}
+
+/// The ship card's box: the pill, a row per missing skill (hover = the items needing it), and a note
+/// that the ship still counts.
+fn missing_box(ui: &mut Ui, d: &DogmaData, missing: &[Missing], test: bool) {
+    let frame = egui::Frame::new().fill(WARN_BG).stroke(Stroke::new(1.0, ATTENTION.gamma_multiply(0.45))).corner_radius(8).inner_margin(egui::Margin::same(8));
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 3.0;
+        missing_pill(ui);
+        ui.add_space(2.0);
+        for m in missing {
+            let (row, cut) = skill_row(ui, d, m, true, test);
+            row.on_hover_ui(|ui| {
+                // the whole name too, when it's cut and isn't sliding
+                if cut && !animations() {
+                    ui.label(RichText::new(format!("{} {}", d.name(m.skill), tetherworks_core::map::roman(m.need))).font(font_bold(12.0)).color(TEXT));
+                }
+                ui.label(RichText::new("Needed for").font(font(11.5)).color(MUTED));
+                for &t in &m.items {
+                    ui.label(RichText::new(d.name(t)).font(font(12.0)).color(TEXT));
+                }
+            });
+        }
+        ui.add_space(2.0);
+        ui.label(RichText::new("Still counted in the fleet's numbers, as if trained.").font(font(11.0)).color(MUTED));
     });
 }

@@ -3,6 +3,10 @@
 What's new in each version of Tetherworks (called Slipway before 0.7.0). The app shows these under Help › What's new, and each GitHub
 release uses its version's section. Newest first; one `## <version>` heading per release.
 
+## Unreleased
+- Fleet Planner: hypothetical pilots you name and keep, like "T1 Retriever" or "Max Hulk". Add one under Hypothetical pilots and set each skill with five squares, starting from all V, all 0 or a copy of one of your characters; the list shows only the skills that matter to your fits. Right-click a pilot to rename, edit, duplicate or delete it, or double-click its name to rename it. The All V pilot is now one of these, so you can rename or change it too.
+- Fleet Planner: pilots who lack the skills for their ship, a module, a rig, a drone, a crystal or a burst charge are now flagged. Their card in the Pilots list and their ship on the board get a terracotta "!", and the card says how many items they can't use. Hover the card for the missing skills, shown EVE's way with five squares, and click the ship for the same list on its card, where hovering a skill shows what needs it. These ships still count in the fleet's numbers, as if trained. Update game data once after updating, so Tetherworks knows the skill level each item needs.
+
 ## 0.9.1
 - Two new tools are on the way, shown on the hub as Coming soon: NPC Market, a browser for everything NPCs sell across every region, and Hoarder's Vault, for your ore stockpile, what its minerals are worth and how many ships your blueprints can build from it.
 

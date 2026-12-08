@@ -69,7 +69,7 @@ impl FleetTool {
         if let Some((_, r)) = self.site_cache.iter().find(|(k, _)| *k == key) {
             return Some((scan, r.clone()));
         }
-        let pilot = pilots(d, sh);
+        let pilot = pilots(d, sh, &self.hypos);
         let r = site::clear(d, &scan, &f, &self.fits, &pilot);
         if self.site_cache.len() >= KEEP {
             self.site_cache.remove(0);
@@ -196,12 +196,7 @@ impl FleetTool {
                 let fit = s.fit.and_then(|id| self.fits.iter().find(|x| x.id == id));
                 let Some(fit) = fit else { continue };
                 let role = fit.role(d);
-                let name = match s.pilot {
-                    crate::fleets::PilotRef::AllV => "All V pilot".to_string(),
-                    crate::fleets::PilotRef::Character(id) => {
-                        sh.accounts.iter().find(|a| a.character_id == id).map_or("Unknown character".into(), |a| a.name.clone())
-                    }
-                };
+                let name = crate::board::pilot_name(&sh.accounts, &self.hypos, s.pilot);
                 let left = format!("{name} · {}", d.name(fit.fit.ship));
                 let (right, col) = if main.cant.contains(&k) {
                     (format!("can't mine {}", d.name(main.ore)), ATTENTION)

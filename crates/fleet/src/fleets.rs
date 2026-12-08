@@ -17,8 +17,11 @@ const DRONES_OUT: usize = 5;
 pub enum PilotRef {
     /// One of your characters, with their synced skills.
     Character(u64),
-    /// A made-up pilot with every skill at V.
+    /// A made-up pilot with every skill at V (fleets saved before hypothetical pilots; moved onto
+    /// the "All V pilot" when they load).
     AllV,
+    /// A saved hypothetical pilot (`pilots::Hypo`).
+    Hypo(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -255,6 +258,72 @@ pub struct ShipResult {
     pub cycle_chips: Vec<Chip>,
     /// Skills not synced for this character: worked out with none.
     pub no_skills: bool,
+    /// Skills the pilot lacks for the hull, modules, rigs, charges or drones (real characters only).
+    /// The ship still counts in every figure, as if trained.
+    pub missing: Vec<Missing>,
+}
+
+/// One skill a pilot lacks, and the items that need it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Missing {
+    pub skill: u32,
+    /// The highest level any of the items needs.
+    pub need: u8,
+    pub has: u8,
+    /// Type IDs, in fit order, each once.
+    pub items: Vec<u32>,
+}
+
+/// How many different items a pilot can't fly or use.
+pub fn unusable(missing: &[Missing]) -> usize {
+    let mut v: Vec<u32> = missing.iter().flat_map(|m| m.items.iter().copied()).collect();
+    v.sort_unstable();
+    v.dedup();
+    v.len()
+}
+
+/// Adds `more` to `into`: new skills appended, the higher level needed kept, items joined.
+pub fn merge_missing(into: &mut Vec<Missing>, more: &[Missing]) {
+    for m in more {
+        match into.iter_mut().find(|x| x.skill == m.skill) {
+            Some(x) => {
+                x.need = x.need.max(m.need);
+                for t in &m.items {
+                    if !x.items.contains(t) {
+                        x.items.push(*t);
+                    }
+                }
+            }
+            None => into.push(m.clone()),
+        }
+    }
+}
+
+/// The skills a pilot lacks for a fit: the hull, then modules and rigs with their charges, then drones.
+pub fn missing_skills(d: &DogmaData, fit: &Fit, pilot: &Pilot) -> Vec<Missing> {
+    let mut items: Vec<u32> = vec![fit.ship];
+    for m in &fit.modules {
+        items.push(m.type_id);
+        items.extend(m.charge);
+    }
+    items.extend(&fit.drones);
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<Missing> = Vec::new();
+    for t in items {
+        if !seen.insert(t) {
+            continue;
+        }
+        for (skill, need, has) in d.missing_skills(t, pilot) {
+            match out.iter_mut().find(|m| m.skill == skill) {
+                Some(m) => {
+                    m.need = m.need.max(need);
+                    m.items.push(t);
+                }
+                None => out.push(Missing { skill, need, has, items: vec![t] }),
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -323,6 +392,9 @@ pub fn work(d: &DogmaData, fleet: &Fleet, library: &[SavedFit], pilot: &dyn Fn(P
             continue;
         };
         let p = &pilots[i].0;
+        if !pilots[i].1 {
+            r.missing = missing_skills(d, fit, p);
+        }
         let c = Calc::new(d, fit, p, &buffs);
         let running = c.running(fit);
         r.has_core = fit.modules.iter().any(|m| is_core(d, m.type_id));
@@ -614,6 +686,51 @@ mod tests {
         f.target = d.type_by_name("Veldspar");
         let r = work(&d, &f, &lib, &|_| Some(p.clone()), Some(1));
         assert_eq!(r.ships[0].rates[0].charge, d.type_by_name("Simple Asteroid Mining Crystal Type A I"));
+    }
+
+    #[test]
+    fn missing_skills_are_listed_but_still_count() {
+        let d = data();
+        let lib = vec![saved(&d, 1, METEOR_GNASHER)];
+        let mut f = one(&d, 1, "Kernite");
+        f.ships[0].pilot = PilotRef::Character(7);
+        f.ships[0].crystal = fits::Crystal { tech: 2, kind: 'B' };
+        let hulk = d.type_by_name("Hulk").unwrap();
+        let exhumers = d.type_by_name("Exhumers").unwrap();
+        let crystal = d.type_by_name("Coherent Asteroid Mining Crystal Type B II").unwrap();
+        let (crystal_skill, _) = d.required_skills(crystal)[0];
+        // no Exhumers, and not the Tech II crystal's skill either
+        let mut p = pilot(&d, &[("Exhumers", 0)]);
+        p.skills.remove(&crystal_skill);
+        let r = work(&d, &f, &lib, &|_| Some(p.clone()), None);
+        let s = &r.ships[0];
+        let ex = s.missing.iter().find(|m| m.skill == exhumers).expect("Exhumers missing");
+        assert_eq!((ex.need, ex.has), (1, 0), "old game data has no levels: counts as I");
+        assert_eq!(ex.items, vec![hulk]);
+        assert!(s.missing.iter().any(|m| m.skill == crystal_skill && m.items.contains(&crystal)), "{:?}", s.missing);
+        assert!(unusable(&s.missing) >= 2);
+        assert!(s.m3h > 0.0, "the ship still counts");
+        // all V pilots and characters without synced skills never warn
+        f.ships[0].pilot = PilotRef::AllV;
+        let all_v = d.pilot_all(5);
+        assert!(work(&d, &f, &lib, &|_| Some(all_v.clone()), None).ships[0].missing.is_empty());
+        f.ships[0].pilot = PilotRef::Character(7);
+        assert!(work(&d, &f, &lib, &|_| None, None).ships[0].missing.is_empty());
+    }
+
+    #[test]
+    fn required_levels_come_from_the_game_data() {
+        let mut d = data();
+        let hulk = d.type_by_name("Hulk").unwrap();
+        let exhumers = d.type_by_name("Exhumers").unwrap();
+        // game data with the levels kept: Exhumers needed at V, say
+        let level1 = 277;
+        d.attrs.insert(level1, tetherworks_core::dogma::AttrInfo { name: "requiredSkill1Level".into(), default: 0.0, stackable: true });
+        d.types.get_mut(&hulk).unwrap().attrs.push((level1, 5.0));
+        assert!(d.required_skills(hulk).contains(&(exhumers, 5)));
+        let p = pilot(&d, &[("Exhumers", 4)]);
+        assert_eq!(d.missing_skills(hulk, &p), vec![(exhumers, 5, 4)]);
+        assert!(d.missing_skills(hulk, &d.pilot_all(5)).is_empty());
     }
 
     #[test]

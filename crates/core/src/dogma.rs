@@ -69,6 +69,12 @@ pub const MINING_ATTRS: &[&str] = &[
     "requiredSkill4",
     "requiredSkill5",
     "requiredSkill6",
+    "requiredSkill1Level",
+    "requiredSkill2Level",
+    "requiredSkill3Level",
+    "requiredSkill4Level",
+    "requiredSkill5Level",
+    "requiredSkill6Level",
 ];
 
 /// Item categories kept (by name): everything that can be fitted, loaded, launched, plugged in or trained.
@@ -311,6 +317,29 @@ impl DogmaData {
             .collect();
         v.sort_by_cached_key(|t| self.name(*t).to_lowercase());
         v
+    }
+
+    /// The skills an item needs (its own requiredSkill1–6 at their levels), as (skill, level). Game data
+    /// saved before the levels were kept has only the skills: those count as level I.
+    pub fn required_skills(&self, type_id: u32) -> Vec<(u32, u8)> {
+        (1..=6)
+            .filter_map(|n| {
+                let skill = self.base(type_id, &format!("requiredSkill{n}"))? as u32;
+                let level = self.base(type_id, &format!("requiredSkill{n}Level")).unwrap_or(1.0).clamp(1.0, 5.0) as u8;
+                (skill > 0).then_some((skill, level))
+            })
+            .collect()
+    }
+
+    /// What a pilot lacks to use an item: (skill, level needed, level trained).
+    pub fn missing_skills(&self, type_id: u32, pilot: &Pilot) -> Vec<(u32, u8, u8)> {
+        self.required_skills(type_id)
+            .into_iter()
+            .filter_map(|(s, need)| {
+                let has = pilot.skills.get(&s).copied().unwrap_or(0);
+                (has < need).then_some((s, need, has))
+            })
+            .collect()
     }
 
     /// m³ per unit after compression ÷ before, for a raw ore/ice/gas (None if it can't be compressed).

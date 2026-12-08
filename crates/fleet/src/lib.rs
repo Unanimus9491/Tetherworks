@@ -7,6 +7,8 @@ mod board;
 pub mod eft;
 pub mod fits;
 pub mod fleets;
+pub mod pilots;
+mod pilot_editor;
 pub mod site;
 mod site_tab;
 
@@ -115,6 +117,14 @@ pub struct FleetTool {
     target_search: String,
     confirm_delete_fleet: Option<u64>,
     fleets_changed: bool,
+    // Hypothetical pilots
+    hypos: Vec<pilots::Hypo>,
+    hypos_changed: bool,
+    /// Bumped whenever a pilot's skills change, so fleets work out again.
+    hypos_gen: u64,
+    /// A pilot's name being typed over in the sidebar: (pilot, text).
+    renaming: Option<(u64, String)>,
+    pilot_edit: Option<pilot_editor::PilotEdit>,
     // Clear a site
     site: SiteSave,
     site_changed: bool,
@@ -146,11 +156,15 @@ impl FleetTool {
             fits::settle(&sh.dogma, &mut f.fit);
         }
         let next_id = fits.iter().map(|f| f.id).max().unwrap_or(0) + 1;
-        let fleets: Vec<Fleet> = load_or_set_aside(&dir.join(FLEETS_FILE)).unwrap_or_default();
+        let mut fleets: Vec<Fleet> = load_or_set_aside(&dir.join(FLEETS_FILE)).unwrap_or_default();
+        let saved_hypos: Option<Vec<pilots::Hypo>> = load_or_set_aside(&dir.join(pilots::PILOTS_FILE));
+        let first_run = saved_hypos.is_none() && !dir.join(pilots::PILOTS_FILE).exists();
+        let mut hypos = saved_hypos.unwrap_or_default();
+        let (hypos_changed, fleets_moved) = pilots::settle(&mut hypos, first_run, &mut fleets);
         let site: SiteSave = load_or_set_aside(&dir.join(SITE_FILE)).unwrap_or_default();
         let fleet_sel = sh.settings.get::<u64>("fleet_fleet").filter(|id| fleets.iter().any(|f| f.id == *id)).or_else(|| fleets.first().map(|f| f.id));
         let sel = sh.settings.get::<u64>("fleet_fit").filter(|id| fits.iter().any(|f| f.id == *id)).or_else(|| fits.first().map(|f| f.id));
-        Self {
+        let mut tool = Self {
             dir,
             fits,
             next_id,
@@ -166,7 +180,8 @@ impl FleetTool {
             fits_gen: 0,
             fleets,
             fleet_sel,
-            ship_sel: None,
+            // screenshot runs: BPO_TEST_SHIP=<ship id> opens that ship's card
+            ship_sel: if sh.test { std::env::var("BPO_TEST_SHIP").ok().and_then(|v| v.parse().ok()) } else { None },
             pans: HashMap::new(),
             drag: None,
             pick: None,
@@ -175,17 +190,42 @@ impl FleetTool {
             cache: None,
             target_search: String::new(),
             confirm_delete_fleet: None,
-            fleets_changed: false,
+            fleets_changed: fleets_moved,
+            hypos,
+            hypos_changed,
+            hypos_gen: 0,
+            renaming: None,
+            pilot_edit: None,
             site,
             site_changed: false,
             site_scan: None,
             site_cache: vec![],
-        }
+        };
+        tool.test_hooks(sh);
+        tool
     }
 
     fn save_site(&self) {
         if let Ok(json) = serde_json::to_vec_pretty(&self.site) {
             let _ = atomic_write(&self.dir.join(SITE_FILE), &json);
+        }
+    }
+
+    /// Screenshot runs: open the pilot editor named by BPO_TEST_PILOTEDIT.
+    fn test_hooks(&mut self, sh: &Shared) {
+        if !sh.test {
+            return;
+        }
+        if let Some(id) = std::env::var("BPO_TEST_PILOTEDIT").ok().and_then(|v| v.parse::<u64>().ok())
+            && let Some(h) = self.hypos.iter().find(|h| h.id == id)
+        {
+            self.pilot_edit = Some(pilot_editor::PilotEdit::new(h, &sh.dogma, &self.fits));
+        }
+    }
+
+    fn save_hypos(&self) {
+        if let Ok(json) = serde_json::to_vec_pretty(&self.hypos) {
+            let _ = atomic_write(&self.dir.join(pilots::PILOTS_FILE), &json);
         }
     }
 
@@ -897,6 +937,11 @@ impl Tool for FleetTool {
             self.fleets_changed = false;
             self.save_fleets();
         }
+        if self.hypos_changed {
+            self.hypos_changed = false;
+            self.hypos_gen += 1;
+            self.save_hypos();
+        }
         if self.site_changed {
             self.site_changed = false;
             self.save_site();
@@ -1010,13 +1055,14 @@ mod tests {
         let at = egui::pos2(700.0, 600.0);
         let frame = |events: Vec<egui::Event>, tool: &mut FleetTool, sh: &mut Shared| {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| tool.ui(ui, sh));
+            let mut out = ctx.run_ui(input, |ui| tool.ui(ui, sh));
+            out.textures_delta.clear(); // headless: nothing applies the font atlas
         };
         let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         frame(vec![], &mut tool, &mut sh);
         frame(vec![egui::Event::PointerMoved(at)], &mut tool, &mut sh);
         for n in 0..3 {
-            tool.pick = Some(PilotRef::AllV);
+            tool.pick = Some(PilotRef::Hypo(tool.hypos[0].id));
             frame(vec![button(true)], &mut tool, &mut sh);
             frame(vec![button(false)], &mut tool, &mut sh);
             frame(vec![], &mut tool, &mut sh);
