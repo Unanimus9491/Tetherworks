@@ -25,7 +25,10 @@ pub const SCOPE_SKILLS: &str = "esi-skills.read_skills.v1";
 /// Planetary Interaction colonies (the PI tool's Colonies view). Asked for together with skills,
 /// so characters only log in again once.
 pub const SCOPE_PLANETS: &str = "esi-planets.manage_planets.v1";
-pub const SCOPES: &str = "esi-characters.read_blueprints.v1 esi-industry.read_character_jobs.v1 esi-skills.read_skills.v1 esi-planets.manage_planets.v1";
+/// The active clone's implants (the Fleet Planner's mining bonuses).
+pub const SCOPE_IMPLANTS: &str = "esi-clones.read_implants.v1";
+pub const SCOPES: &str =
+    "esi-characters.read_blueprints.v1 esi-industry.read_character_jobs.v1 esi-skills.read_skills.v1 esi-planets.manage_planets.v1 esi-clones.read_implants.v1";
 const AUTHORIZE_URL: &str = "https://login.eveonline.com/v2/oauth/authorize/";
 const TOKEN_URL: &str = "https://login.eveonline.com/v2/oauth/token";
 pub(crate) const ESI_BASE: &str = "https://esi.evetech.net";
@@ -50,7 +53,7 @@ pub struct Account {
 
 /// Permissions added after the first release: a character whose login predates them still syncs
 /// its blueprints, but needs to log in again for what these unlock.
-pub const NEWER_SCOPES: [&str; 3] = [SCOPE_JOBS, SCOPE_SKILLS, SCOPE_PLANETS];
+pub const NEWER_SCOPES: [&str; 4] = [SCOPE_JOBS, SCOPE_SKILLS, SCOPE_PLANETS, SCOPE_IMPLANTS];
 
 /// Which of the newer permissions a login didn't grant.
 pub fn missing_scopes(granted: &[String]) -> Vec<String> {
@@ -63,6 +66,7 @@ pub fn scope_use(scope: &str) -> (&'static str, &'static str) {
         SCOPE_JOBS => ("Read industry jobs", "Collection & Industry Planner \u{b7} jobs"),
         SCOPE_SKILLS => ("Read skills", "Planetary Interaction \u{b7} skill check"),
         SCOPE_PLANETS => ("Read colonies", "Planetary Interaction \u{b7} colonies"),
+        SCOPE_IMPLANTS => ("Read implants", "Fleet Planner \u{b7} implants"),
         _ => ("Other permission", "Tetherworks"),
     }
 }
@@ -681,6 +685,8 @@ pub struct SyncResult {
     pub without_new_scopes: Vec<String>,
     /// PI colonies of every character that synced them, by character ID.
     pub colonies: HashMap<u64, Vec<crate::colonies::Colony>>,
+    /// Active-clone implants of every character with the implants permission, by character ID.
+    pub implants: HashMap<u64, Vec<u32>>,
 }
 
 /// One character's skills: the level usable right now for each skill they have (an Alpha clone's
@@ -716,6 +722,34 @@ fn fetch_skills(character_id: u64, access_token: &str) -> Result<CharSkills, Esi
     let mut resp = net::esi_get(&url, &esi_headers(&bearer))?;
     let text = resp.body_mut().read_to_string().map_err(|e| EsiError::Other(net::describe(&e, "EVE's API")))?;
     parse_skills(&text).map_err(EsiError::Other)
+}
+
+/// The active clone's implants (type IDs).
+fn fetch_implants(character_id: u64, access_token: &str) -> Result<Vec<u32>, EsiError> {
+    let url = format!("{ESI_BASE}/characters/{character_id}/implants");
+    let bearer = format!("Bearer {access_token}");
+    let mut resp = net::esi_get(&url, &esi_headers(&bearer))?;
+    let text = resp.body_mut().read_to_string().map_err(|e| EsiError::Other(net::describe(&e, "EVE's API")))?;
+    parse_implants(&text).map_err(EsiError::Other)
+}
+
+fn parse_implants(text: &str) -> Result<Vec<u32>, String> {
+    serde_json::from_str(text).map_err(|e| format!("implants: {e}"))
+}
+
+pub fn implants_path(dir: &Path) -> PathBuf {
+    dir.join("implants.json")
+}
+
+/// Implants from the last sync, by character ID (a cache, like skills).
+pub fn load_implants(path: &Path) -> HashMap<u64, Vec<u32>> {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save_implants(path: &Path, implants: &HashMap<u64, Vec<u32>>) {
+    if let Ok(json) = serde_json::to_vec(implants) {
+        let _ = atomic_write(path, &json);
+    }
 }
 
 pub fn skills_path(dir: &Path) -> PathBuf {
@@ -834,6 +868,18 @@ pub fn start_sync(accounts: Vec<Account>, mut planet_names: HashMap<u64, String>
                                             false
                                         }
                                     });
+                            // implants (Fleet Planner): a login without the permission just flies with
+                            // none, and the hub chip asks for a new login; a failure here doesn't stop the sync
+                            if colonies_ok && has(SCOPE_IMPLANTS) {
+                                match fetch_implants(acc.character_id, &t.access_token) {
+                                    Ok(i) => {
+                                        out.implants.insert(acc.character_id, i);
+                                    }
+                                    Err(EsiError::Status(403)) => add_missing(&mut acc.missing_scopes, SCOPE_IMPLANTS),
+                                    Err(EsiError::Busy(secs)) => busy = Some(secs),
+                                    Err(e) => out.errors.push(format!("{}: implants: {e}", acc.name)),
+                                }
+                            }
                             if needs_login {
                                 out.without_new_scopes.push(acc.name.clone());
                             }
@@ -1060,7 +1106,8 @@ mod tests {
         let all: Vec<String> = SCOPES.split(' ').map(String::from).collect();
         assert!(missing_scopes(&all).is_empty());
         let old = vec!["esi-characters.read_blueprints.v1".to_string(), SCOPE_JOBS.to_string()];
-        assert_eq!(missing_scopes(&old), vec![SCOPE_SKILLS, SCOPE_PLANETS]);
+        assert_eq!(missing_scopes(&old), vec![SCOPE_SKILLS, SCOPE_PLANETS, SCOPE_IMPLANTS]);
+        assert_eq!(parse_implants("[22553, 27102]").unwrap(), vec![22553, 27102]);
         let mut m = vec![SCOPE_PLANETS.to_string()];
         add_missing(&mut m, SCOPE_JOBS);
         add_missing(&mut m, SCOPE_JOBS);

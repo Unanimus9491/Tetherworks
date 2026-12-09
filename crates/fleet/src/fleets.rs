@@ -1,7 +1,6 @@
 //! Saved fleets and what they mine: each ship's fit made ready for the target (crystals, burst charges,
 //! industrial core), boosts across the fleet, output, crits, residue, hauler fill times and compression.
 
-use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use tetherworks_core::dogma::{Buff, Calc, DogmaData, Fit, Pilot, strongest};
@@ -307,6 +306,7 @@ pub fn missing_skills(d: &DogmaData, fit: &Fit, pilot: &Pilot) -> Vec<Missing> {
         items.extend(m.charge);
     }
     items.extend(&fit.drones);
+    items.extend(&fit.implants);
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<Missing> = Vec::new();
     for t in items {
@@ -352,7 +352,7 @@ pub struct FleetResult {
 /// (chips) is worked out for the `detail` ship and for ships with values typed over.
 pub fn work(d: &DogmaData, fleet: &Fleet, library: &[SavedFit], pilot: &dyn Fn(PilotRef) -> Option<Pilot>, detail: Option<u64>) -> FleetResult {
     let mut out = FleetResult::default();
-    let empty = Pilot { skills: HashMap::new() };
+    let empty = Pilot::default();
     let pilots: Vec<(Pilot, bool)> = fleet
         .ships
         .iter()
@@ -362,7 +362,13 @@ pub fn work(d: &DogmaData, fleet: &Fleet, library: &[SavedFit], pilot: &dyn Fn(P
         })
         .collect();
     let saved: Vec<Option<&SavedFit>> = fleet.ships.iter().map(|s| s.fit.and_then(|f| library.iter().find(|x| x.id == f))).collect();
-    let fitted: Vec<Option<Fit>> = fleet.ships.iter().zip(&saved).map(|(s, f)| f.map(|f| prepared(d, f, s, fleet.target))).collect();
+    let mut fitted: Vec<Option<Fit>> = fleet.ships.iter().zip(&saved).map(|(s, f)| f.map(|f| prepared(d, f, s, fleet.target))).collect();
+    // implants come from the pilot, never from the fit's text
+    for (f, (p, _)) in fitted.iter_mut().zip(&pilots) {
+        if let Some(f) = f {
+            f.implants = p.implants.clone();
+        }
+    }
     let roles: Vec<Option<Role>> = saved.iter().map(|f| f.map(|f| f.role(d))).collect();
 
     // boosts: the strongest of each burst from every booster
@@ -543,7 +549,7 @@ fn rate(c: &Calc, item: usize, type_id: u32, charge: Option<u32>, drone: bool) -
 /// The working for a mining module or drone, as chips: base, then what the hull, crystal, skills,
 /// the rest of the fit and boosts each multiply it by. Worked out by adding one part at a time.
 fn chips(d: &DogmaData, fit: &Fit, x: &Rate, pilot: &Pilot, buffs: &[Buff], ship: &Ship, boosters: &[String]) -> (Vec<Chip>, Vec<Chip>) {
-    let none = Pilot { skills: HashMap::new() };
+    let none = Pilot::default();
     let alone = |charge: Option<u32>| -> Fit {
         let mut f = Fit { ship: fit.ship, ..Default::default() };
         if x.drone {
@@ -584,7 +590,10 @@ fn chips(d: &DogmaData, fit: &Fit, x: &Rate, pilot: &Pilot, buffs: &[Buff], ship
         let base = d.base(x.type_id, attr).unwrap_or(0.0) * scale;
         let a = get(&alone(None), &none, &[], attr) * scale;
         let a2 = if x.charge.is_some() { get(&alone(x.charge), &none, &[], attr) * scale } else { a };
-        let b = get(&alone(x.charge), pilot, &[], attr) * scale;
+        let skills_only = Pilot { implants: vec![], ..pilot.clone() };
+        let b = get(&alone(x.charge), &skills_only, &[], attr) * scale;
+        let with_implants = Fit { implants: pilot.implants.clone(), ..alone(x.charge) };
+        let bi = get(&with_implants, &skills_only, &[], attr) * scale;
         let cf = full(attr, &[]) * scale;
         let dd = full(attr, buffs) * scale;
         let ratio = |n: f64, m: f64| if m.abs() > 1e-12 { n / m } else { 1.0 };
@@ -601,7 +610,9 @@ fn chips(d: &DogmaData, fit: &Fit, x: &Rate, pilot: &Pilot, buffs: &[Buff], ship
             push("crystal", "Crystal", d.name(ch), ratio(a2, a));
         }
         push("skills", "Skills", "the pilot's skills, incl. hull bonuses per level".into(), ratio(b, a2));
-        push("fit", "Fit", if mods.is_empty() { "the rest of the fit".into() } else { mods.join(", ") }, ratio(cf, b));
+        let implants: Vec<String> = pilot.implants.iter().map(|t| d.name(*t)).collect();
+        push("implants", "Implants", implants.join(", "), ratio(bi, b));
+        push("fit", "Fit", if mods.is_empty() { "the rest of the fit".into() } else { mods.join(", ") }, ratio(cf, bi));
         push("boosts", "Boosts", if boosters.is_empty() { "fleet boosts".into() } else { format!("bursts from {}", boosters.join(", ")) }, ratio(dd, cf));
         for c in &mut v {
             if let Some(o) = ship.overridden(&c.key) {
@@ -731,6 +742,37 @@ mod tests {
         let p = pilot(&d, &[("Exhumers", 4)]);
         assert_eq!(d.missing_skills(hulk, &p), vec![(exhumers, 5, 4)]);
         assert!(d.missing_skills(hulk, &d.pilot_all(5)).is_empty());
+    }
+
+    #[test]
+    fn implants_come_from_the_pilot() {
+        let mut d = data();
+        // the test game data has no implants: a made-up one with Astrogeology's mining bonus
+        let astro = d.type_by_name("Astrogeology").unwrap();
+        let mut imp = d.types[&astro].clone();
+        imp.name = "Test Mining Implant".into();
+        // an implant's bonus is flat (a skill's grows with its level): keep the ship-modules effect, +5 %
+        imp.effects.retain(|e| d.effects.get(e).is_some_and(|x| x.mods.iter().any(|m| m.func == tetherworks_core::dogma::Func::LocationSkill)));
+        let bonus = d.attr("miningAmountBonus").unwrap();
+        imp.attrs = vec![(bonus, 5.0)];
+        d.types.insert(990_001, imp);
+        let mut saved_fit = saved(&d, 1, METEOR_GNASHER);
+        saved_fit.fit.implants = vec![990_001]; // in the fit's text: never used
+        let lib = vec![saved_fit];
+        let mut f = one(&d, 1, "Kernite");
+        f.ships[0].pilot = PilotRef::Character(7);
+        let plain = d.pilot_all(5);
+        let mut with = plain.clone();
+        with.implants = vec![990_001];
+        let a = work(&d, &f, &lib, &|_| Some(plain.clone()), Some(1));
+        let b = work(&d, &f, &lib, &|_| Some(with.clone()), Some(1));
+        assert!(a.ships[0].fit.as_ref().unwrap().implants.is_empty(), "the fit's own implants aren't used");
+        assert!(b.ships[0].m3h > a.ships[0].m3h * 1.01, "{} vs {}", b.ships[0].m3h, a.ships[0].m3h);
+        assert!(!a.ships[0].amount_chips.iter().any(|c| c.label == "Implants"));
+        let chip = b.ships[0].amount_chips.iter().find(|c| c.label == "Implants").expect("an Implants step");
+        assert!(chip.value > 1.01 && chip.source.contains("Test Mining Implant"), "{chip:?}");
+        let product: f64 = b.ships[0].amount_chips.iter().map(|c| c.value).product();
+        assert!((product - b.ships[0].rates[0].amount).abs() < 1e-6 * product, "the steps still multiply out");
     }
 
     #[test]

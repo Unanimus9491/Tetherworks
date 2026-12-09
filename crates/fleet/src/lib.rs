@@ -592,6 +592,16 @@ impl FleetTool {
             self.rack(ui, d, i, slot);
         }
         self.drones(ui, d, i);
+        ui.add_space(6.0);
+        ui.label(RichText::new("Implants").font(font_bold(14.0)).color(GOLD_PALE));
+        let note = if self.fits[i].fit.implants.is_empty() {
+            "Implants come from the pilot: your characters' synced ones, or the ones set for a hypothetical pilot.".to_string()
+        } else {
+            let n = self.fits[i].fit.implants.len();
+            format!("Implants come from the pilot. The {n} in this fit's text {} kept, but not used.", if n == 1 { "is" } else { "are" })
+        };
+        ui.label(RichText::new(note).font(font(11.5)).color(MUTED));
+        ui.add_space(6.0);
         ui.label(
             RichText::new("Crystals and burst charges are chosen per ship on the fleet board and assumed to be stocked, so cargo isn't needed.")
                 .font(font(11.5))
@@ -899,10 +909,6 @@ impl Tool for FleetTool {
 
     fn icon(&self) -> Icon {
         Icon::Mining
-    }
-
-    fn stage(&self) -> Stage {
-        Stage::Beta
     }
 
     fn tick(&mut self, _sh: &mut Shared) {}

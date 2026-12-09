@@ -22,6 +22,9 @@ pub const INSTANCE_PORT: u16 = 51792;
 pub const AFTER_UPDATE_ARG: &str = "--after-update";
 
 const GREETING: &str = "tetherworks";
+/// What a running copy says once the app is Artifex Horizon (1.0). Accepted too, so this build
+/// and a 1.0 copy still find each other on the port.
+const NEXT_GREETING: &str = "artifexhorizon";
 const SHOW: &str = "show";
 
 pub enum Claim {
@@ -76,7 +79,9 @@ fn hand_off() -> std::io::Result<()> {
 }
 
 fn parse_greeting(line: &str) -> Option<u32> {
-    line.trim().strip_prefix(GREETING)?.trim().parse().ok()
+    let line = line.trim();
+    let rest = line.strip_prefix(GREETING).or_else(|| line.strip_prefix(NEXT_GREETING))?;
+    rest.trim().parse().ok()
 }
 
 impl Primary {
@@ -176,6 +181,8 @@ mod tests {
         assert_eq!(parse_greeting("tetherworks 1234"), Some(1234));
         assert_eq!(parse_greeting("HTTP/1.1 400 Bad Request\r\n"), None);
         assert_eq!(parse_greeting("tetherworks\n"), None);
+        assert_eq!(parse_greeting("artifexhorizon 1234\n"), Some(1234), "a 1.0 copy");
+        assert_eq!(parse_greeting("artifexhorizon\n"), None);
         assert_eq!(parse_greeting(""), None);
     }
 

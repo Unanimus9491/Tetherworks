@@ -465,7 +465,7 @@ fn char_tooltip(ui: &mut Ui, a: &esi::Account, state: CharState, synced: &str) {
             ui.add_space(2.0);
             small(ui, "Click to log in again.", MUTED);
         }
-        CharState::Ok => small(ui, &with_what(synced, "blueprints, jobs, skills and PI"), MUTED),
+        CharState::Ok => small(ui, &with_what(synced, "blueprints, jobs, skills, PI and implants"), MUTED),
     }
 }
 

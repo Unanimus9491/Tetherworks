@@ -210,33 +210,68 @@ fn outline(style: CardStyle, r: egui::Rect, cut: f32) -> Vec<egui::Pos2> {
     }
 }
 
-/// Fills a panel shape in the given style.
-pub fn shape_fill_as(style: CardStyle, p: &egui::Painter, r: egui::Rect, radius: f32, cut: f32, fill: Color32) {
+/// The shapes that fill a panel in the given style.
+fn fill_shapes(style: CardStyle, r: egui::Rect, radius: f32, cut: f32, fill: Color32) -> Vec<egui::Shape> {
     if style == CardStyle::Rounded {
-        p.rect_filled(r, radius, fill);
-        return;
+        return vec![egui::Shape::rect_filled(r, radius, fill)];
     }
-    p.add(egui::Shape::convex_polygon(outline(style, r, cut), fill, Stroke::NONE));
+    let mut out = vec![egui::Shape::convex_polygon(outline(style, r, cut), fill, Stroke::NONE)];
     if style == CardStyle::Machined && r.height() > 30.0 {
         // faint machined highlight along the top edge
         let y = r.top() + 1.5;
-        p.line_segment(
+        out.push(egui::Shape::line_segment(
             [egui::pos2(r.left() + cut, y), egui::pos2(r.right() - cut, y)],
             Stroke::new(1.0, Color32::from_white_alpha(16)),
-        );
+        ));
+    }
+    out
+}
+
+/// The shape of a panel's border inside `r` in the given style.
+fn stroke_shape(style: CardStyle, r: egui::Rect, radius: f32, cut: f32, stroke: Stroke) -> egui::Shape {
+    if style == CardStyle::Rounded {
+        return egui::Shape::rect_stroke(r, radius, stroke, egui::StrokeKind::Inside);
+    }
+    let h = stroke.width / 2.0;
+    // Shrinking the rect pulls the 45° edges in by h·√2 − h; trim the cut so the border stays parallel.
+    let pts = outline(style, r.shrink(h), (cut - h * (std::f32::consts::SQRT_2 - 1.0)).max(0.0));
+    egui::Shape::closed_line(pts, stroke)
+}
+
+/// Fills a panel shape in the given style.
+pub fn shape_fill_as(style: CardStyle, p: &egui::Painter, r: egui::Rect, radius: f32, cut: f32, fill: Color32) {
+    for s in fill_shapes(style, r, radius, cut, fill) {
+        p.add(s);
     }
 }
 
 /// Draws a panel's border inside `r` in the given style.
 pub fn shape_stroke_as(style: CardStyle, p: &egui::Painter, r: egui::Rect, radius: f32, cut: f32, stroke: Stroke) {
-    if style == CardStyle::Rounded {
-        p.rect_stroke(r, radius, stroke, egui::StrokeKind::Inside);
-        return;
-    }
-    let h = stroke.width / 2.0;
-    // Shrinking the rect pulls the 45° edges in by h·√2 − h; trim the cut so the border stays parallel.
-    let pts = outline(style, r.shrink(h), (cut - h * (std::f32::consts::SQRT_2 - 1.0)).max(0.0));
-    p.add(egui::Shape::closed_line(pts, stroke));
+    p.add(stroke_shape(style, r, radius, cut, stroke));
+}
+
+/// A frame around `body` drawn as a card in the current style (chamfered, clipped, machined or
+/// rounded), for panels laid out by egui rather than painted at a known size. `min_height` is the
+/// least height of the content, so cards in a row can match.
+pub fn card_frame<R>(
+    ui: &mut egui::Ui,
+    fill: Color32,
+    stroke: Stroke,
+    margin: egui::Margin,
+    min_height: f32,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let resp = egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+        ui.set_min_height(min_height);
+        body(ui)
+    });
+    let style = card_style();
+    let r = resp.response.rect;
+    let mut shapes = fill_shapes(style, r, 12.0, CUT, fill);
+    shapes.push(stroke_shape(style, r, 12.0, CUT, stroke));
+    ui.painter().set(bg, egui::Shape::Vec(shapes));
+    resp
 }
 
 pub fn shape_fill(p: &egui::Painter, r: egui::Rect, radius: f32, cut: f32, fill: Color32) {

@@ -6,12 +6,14 @@ use tetherworks_core::shared::Shared;
 use tetherworks_core::theme::*;
 use tetherworks_core::widgets::*;
 
-use crate::board::{hm, panel, pilots, row};
+use crate::board::{hm, panel, panel_min, pilots, row};
 use crate::fits::Role;
 use crate::site::{self, Scan, SiteResult};
 use crate::{FleetTool, Tab, role_colour};
 
 const LEFT_W: f32 = 360.0;
+/// Room left for a floating scroll bar so it doesn't cover what's under it.
+const SCROLL_ROOM: f32 = 14.0;
 /// Cached site results kept at once (one per fleet looked at).
 const KEEP: usize = 8;
 
@@ -36,8 +38,12 @@ fn dist(m: f64) -> String {
     }
 }
 
+/// Longer than this (about 14 months) is shown as "A while": usually a mistyped scan.
+const A_WHILE_HOURS: f64 = 10_000.0;
+
 fn time(h: Option<f64>) -> String {
     match h {
+        Some(h) if !h.is_finite() || h >= A_WHILE_HOURS => "A while".into(),
         Some(h) if h * 3600.0 < 1.0 => "<1s".into(),
         Some(h) if h * 60.0 < 1.0 => format!("{:.0}s", h * 3600.0),
         Some(h) => hm(h),
@@ -82,6 +88,8 @@ impl FleetTool {
     pub(crate) fn site_link(&mut self, ui: &mut Ui, sh: &Shared, d: &DogmaData, fi: usize) {
         let fid = self.fleets[fi].id;
         let text = match self.site_result(d, sh, fid) {
+            Some((_, r)) if r.ores.iter().all(|o| o.hours.is_none()) => format!("last scan: {} units · this fleet can't mine any of it", thousands(r.units)),
+            Some((_, r)) if !r.hours.is_finite() || r.hours >= A_WHILE_HOURS => format!("last scan: {} units · a while with this fleet", thousands(r.units)),
             Some((_, r)) => format!("last scan: {} units · about {} with this fleet", thousands(r.units), time(Some(r.hours))),
             None => "paste a survey scan to see how long this fleet takes".into(),
         };
@@ -114,12 +122,14 @@ impl FleetTool {
     }
 
     fn site_left(&mut self, ui: &mut Ui, sh: &Shared, d: &DogmaData) {
+        // keep clear of the scroll bar, which floats over the right edge
+        ui.set_max_width(ui.available_width() - SCROLL_ROOM);
         ui.label(RichText::new("Survey scanner results: select all, copy, paste here").font(font(12.0)).color(MUTED));
         ui.add_space(4.0);
         // one rock per line: long lines scroll sideways rather than wrap
         let text = &mut self.site.text;
         let mut changed = false;
-        egui::Frame::new().stroke(Stroke::new(1.0, BORDER)).corner_radius(6).show(ui, |ui| {
+        egui::Frame::new().stroke(Stroke::new(1.0, BORDER)).corner_radius(frame_radius(6)).show(ui, |ui| {
             egui::ScrollArea::both().id_salt("site_paste").max_height(300.0).min_scrolled_height(300.0).auto_shrink([false, false]).show(ui, |ui| {
                 let mut no_wrap = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
                     let mut job = egui::text::LayoutJob::simple(buf.as_str().to_owned(), egui::FontId::monospace(12.5), TEXT, f32::INFINITY);
@@ -170,7 +180,7 @@ impl FleetTool {
         ui.label(RichText::new("Fleet").font(font(12.0)).color(MUTED));
         let shown = self.site.fleet.and_then(|id| self.fleets.iter().find(|f| f.id == id)).map_or_else(|| "Pick a fleet…".to_string(), |f| f.name.clone());
         let mut pick = self.site.fleet;
-        egui::ComboBox::from_id_salt("site_fleet").width(LEFT_W - 12.0).selected_text(shown).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("site_fleet").width(ui.available_width()).selected_text(shown).show_ui(ui, |ui| {
             for f in &self.fleets {
                 ui.selectable_value(&mut pick, Some(f.id), format!("{} · {} ships", f.name, f.ships.len()));
             }
@@ -188,6 +198,56 @@ impl FleetTool {
         let Some((_, res)) = self.site_result(d, sh, fid) else { return };
         let Some(f) = self.fleets.iter().find(|f| f.id == fid).cloned() else { return };
         let main = res.ores.first().cloned();
+        // the fleet's rate on the ore, ice and gas in the scan: one line each, m³ leaving the rocks
+        // per hour across everything of that kind it can mine
+        use crate::fleets::{Kind, target_kind};
+        // (label, (mined m³/h, residue m³/h) or None when it can mine none of that kind, partly)
+        type KindRate = (&'static str, Option<(f64, f64)>, bool);
+        let mut kinds: Vec<KindRate> = vec![];
+        for (kind, label) in [(Kind::Ore, "Ore"), (Kind::Ice, "Ice"), (Kind::Gas, "Gas")] {
+            let of_kind: Vec<&site::OreLine> = res.ores.iter().filter(|o| target_kind(d, o.ore) == kind).collect();
+            if of_kind.is_empty() {
+                continue;
+            }
+            let mined: Vec<&&site::OreLine> = of_kind.iter().filter(|o| o.hours.is_some()).collect();
+            let hours: f64 = mined.iter().filter_map(|o| o.hours).sum();
+            // each ore's m³ splits between mined and residue in its own proportion
+            let share = |o: &site::OreLine, part: f64| if o.depletion() > 0.0 { o.m3 * part / o.depletion() } else { 0.0 };
+            let m3_mined: f64 = mined.iter().map(|o| share(o, o.mined_h)).sum();
+            let m3_lost: f64 = mined.iter().map(|o| share(o, o.wasted_h)).sum();
+            let partly = !mined.is_empty() && mined.len() < of_kind.len();
+            if mined.is_empty() || hours <= 0.0 {
+                kinds.push((label, None, false));
+            } else {
+                kinds.push((label, Some((m3_mined / hours, m3_lost / hours)), partly));
+            }
+        }
+        if !kinds.is_empty() {
+            panel(ui, |ui| {
+                ui.label(RichText::new("Fleet rate").font(font_bold(13.5)));
+                ui.label(RichText::new("m³ leaving the rocks each hour, mined plus residue").font(font(11.5)).color(MUTED));
+                for (label, rate, partly) in &kinds {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new(format!("{label}:")).color(TEXT));
+                        match rate {
+                            Some((mined, lost)) => {
+                                ui.label(RichText::new(thousands(mined.round() as u64)).color(GOLD)).on_hover_text("mined");
+                                ui.label(RichText::new("+").color(MUTED));
+                                ui.label(RichText::new(thousands(lost.round() as u64)).color(ATTENTION)).on_hover_text("lost to residue");
+                            }
+                            None => {
+                                ui.label(RichText::new("can't mine").color(ATTENTION));
+                            }
+                        }
+                        if *partly {
+                            ui.label(RichText::new("· some can't be mined").font(font(11.5)).color(ATTENTION));
+                        }
+                    });
+                }
+            });
+            ui.add_space(10.0);
+        }
         panel(ui, |ui| {
             ui.label(RichText::new("Who's mining").font(font_bold(13.5)));
             let Some(main) = &main else { return };
@@ -233,26 +293,23 @@ impl FleetTool {
         let Some((_, r)) = self.site_result(d, sh, fid) else { return };
         let fleet = self.fleets.iter().find(|f| f.id == fid).cloned();
         let fname = fleet.as_ref().map_or(String::new(), |f| f.name.clone());
-        // three cards across
-        let w = ((ui.available_width() - 28.0) / 3.0).max(200.0);
+        // three cards across, all as tall as the tallest (measured last frame)
+        let gap = ui.spacing().item_spacing.x;
+        let w = ((ui.available_width() - 2.0 * gap) / 3.0).max(200.0);
+        let tall_id = egui::Id::unique("site_cards_height");
+        let tall: f32 = ui.ctx().data(|m| m.get_temp(tall_id)).unwrap_or(0.0);
+        let mut needed: [f32; 3] = [0.0; 3];
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(vec2(w * 1.2, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(w * 1.2);
-                panel(ui, |ui| {
+                needed[0] = panel_min(ui, tall, |ui| {
                     ui.label(RichText::new(format!("Time to clear with {fname}")).font(font(12.0)).color(MUTED));
+                    if r.ores.iter().all(|o| o.hours.is_none()) {
+                        ui.label(RichText::new("\u{221e}").font(font_bold(40.0)).color(GOLD));
+                        ui.label(RichText::new(format!("The end of time itself: {fname} can't mine anything in this scan.")).font(font(11.5)).color(ATTENTION));
+                        return;
+                    }
                     ui.label(RichText::new(time(Some(r.hours))).font(font_bold(40.0)).color(GOLD));
-                    let mined: f64 = r.ores.iter().map(|o| o.mined_h * o.m3).sum::<f64>() / r.m3.max(1.0);
-                    let wasted: f64 = r.ores.iter().map(|o| o.wasted_h * o.m3).sum::<f64>() / r.m3.max(1.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} m³/h leave the rocks: {} mined + {} lost to residue. Crit bonus ore doesn't come from the rock.",
-                            thousands((mined + wasted).round() as u64),
-                            thousands(mined.round() as u64),
-                            thousands(wasted.round() as u64)
-                        ))
-                        .font(font(11.5))
-                        .color(MUTED),
-                    );
                     ui.label(RichText::new("Best case: every ship mining all the time, no time moving between rocks.").font(font(11.0)).color(MISSING));
                     if r.missing {
                         ui.label(RichText::new("Some ore here can't be mined by this fleet: not counted.").font(font(11.5)).color(ATTENTION));
@@ -261,7 +318,7 @@ impl FleetTool {
             });
             ui.allocate_ui_with_layout(vec2(w * 0.8, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(w * 0.8);
-                panel(ui, |ui| {
+                needed[1] = panel_min(ui, tall, |ui| {
                     ui.label(RichText::new("On the scan").font(font(12.0)).color(MUTED));
                     ui.label(RichText::new(format!("{} units", thousands(r.units))).font(font_bold(20.0)));
                     ui.label(format!("{} m³ · {} rocks", thousands(r.m3.round() as u64), scan.rocks.len()));
@@ -270,7 +327,7 @@ impl FleetTool {
             });
             ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(w);
-                panel(ui, |ui| {
+                needed[2] = panel_min(ui, tall, |ui| {
                     ui.label(RichText::new("Hauler loads").font(font(12.0)).color(MUTED));
                     match (r.loads(r.hauled_m3), r.loads(r.m3)) {
                         (Some(c), Some(raw)) => {
@@ -308,10 +365,15 @@ impl FleetTool {
                 });
             });
         });
+        let most = needed.iter().copied().fold(0.0, f32::max);
+        if (most - tall).abs() > 0.5 {
+            ui.ctx().data_mut(|m| m.insert_temp(tall_id, most));
+            ui.ctx().request_repaint();
+        }
         // per ore
         panel(ui, |ui| {
-            egui::Grid::new("site_ores").num_columns(7).striped(true).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
-                for h in ["Ore", "Rocks", "Units", "m³", "ISK", "Fleet rate", "Fleet time"] {
+            egui::Grid::new("site_ores").num_columns(6).striped(true).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
+                for h in ["Ore", "Rocks", "Units", "m³", "ISK", "Fleet time"] {
                     ui.label(RichText::new(h).font(font(12.0)).color(MUTED));
                 }
                 ui.end_row();
@@ -322,11 +384,10 @@ impl FleetTool {
                     ui.label(thousands(o.m3.round() as u64));
                     ui.label(isk(o.isk));
                     if o.hours.is_some() {
-                        ui.label(RichText::new(format!("{} m³/h", thousands(o.depletion().round() as u64))).color(MUTED));
+                        ui.label(RichText::new(time(o.hours)).color(GOLD_PALE));
                     } else {
                         ui.label(RichText::new("can't mine").color(ATTENTION));
                     }
-                    ui.label(RichText::new(time(o.hours)).color(GOLD_PALE));
                     ui.end_row();
                 }
             });
@@ -335,10 +396,11 @@ impl FleetTool {
         let mut rocks = scan.rocks.clone();
         rocks.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         let rate = |ore: u32| r.ores.iter().find(|o| o.ore == ore).map(|o| o.depletion()).filter(|v| *v > 0.0);
-        egui::Frame::new().fill(CHARCOAL).stroke(Stroke::new(1.0, BORDER)).corner_radius(12).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+        card_frame(ui, CHARCOAL, Stroke::new(1.0, BORDER), egui::Margin::symmetric(16, 12), 0.0, |ui| {
             ui.set_width(ui.available_width());
             let cols = [0.30, 0.13, 0.14, 0.15, 0.13, 0.15];
-            let w = ui.available_width() - 16.0;
+            // six cells, the gaps between them and room for the list's scroll bar
+            let w = ui.available_width() - 5.0 * ui.spacing().item_spacing.x - SCROLL_ROOM;
             ui.horizontal(|ui| {
                 for (k, (h, c)) in ["Rock (nearest first)", "Distance", "Units", "m³", "ISK", "Fleet time"].iter().zip(cols).enumerate() {
                     cell(ui, w * c, RichText::new(*h).font(font(12.0)).color(MUTED), k > 0);
@@ -373,4 +435,18 @@ fn cell(ui: &mut Ui, w: f32, text: RichText, right: bool) {
         ui.set_width(w);
         ui.add(egui::Label::new(text).truncate());
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_read_well() {
+        assert_eq!(time(None), "\u{2014}");
+        assert_eq!(time(Some(0.1 / 3600.0)), "<1s");
+        assert_eq!(time(Some(30.0 / 3600.0)), "30s");
+        assert_eq!(time(Some(2.0e12)), "A while", "a mistyped scan");
+        assert_eq!(time(Some(f64::INFINITY)), "A while");
+    }
 }

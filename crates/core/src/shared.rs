@@ -114,6 +114,8 @@ pub struct Shared {
     pub jobs: Arc<Vec<Job>>,
     /// Every character's skills from the last sync, by character ID (see `skill_level`).
     pub skills: Arc<HashMap<u64, esi::CharSkills>>,
+    /// Every character's active-clone implants from the last sync, by character ID.
+    pub implants: Arc<HashMap<u64, Vec<u32>>>,
     /// K-space systems and their planets, from the game data (PI Locations).
     pub map: Arc<crate::map::Map>,
     /// The PI tool's plans, by product (see [`PiPlansView`]).
@@ -159,6 +161,7 @@ impl Shared {
             plans: Arc::new(PlansView::default()),
             jobs: Arc::new(esi::load_jobs(&esi::jobs_path(&dir))),
             skills: Arc::new(esi::load_skills(&esi::skills_path(&dir))),
+            implants: Arc::new(esi::load_implants(&esi::implants_path(&dir))),
             colonies: Arc::new(crate::colonies::load(&crate::colonies::colonies_path(&dir))),
             map: Arc::new(crate::map::Map::load(&dir)),
             pi_plans: Arc::new(PiPlansView::default()),

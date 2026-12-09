@@ -3,7 +3,11 @@
 What's new in each version of Tetherworks (called Slipway before 0.7.0). The app shows these under Help › What's new, and each GitHub
 release uses its version's section. Newest first; one `## <version>` heading per release.
 
-## Unreleased
+## 0.9.2
+- Fleet Planner is out of Beta.
+- Fleet Planner: its cards now follow the card style setting like the rest of Tetherworks, and Clear a site's cards line up: the three top cards are the same height, every card shares one right edge, and scroll bars no longer cover the figures.
+- Fleet Planner, Clear a site: a fleet that can't mine anything in the scan now shows ∞ (the end of time itself) instead of "<1s", and a time too long to be real (usually a mistyped scan) just says "A while". The fleet's rate moves under the fleet picker, one line each for ore, ice and gas (mined in gold + lost to residue in terracotta), replacing the line under the time; the ore table keeps the time.
+- Fleet Planner: implants. Your characters now mine with the implants in their active clone (Michi's, Highwall, Yeti, mindlinks and the rest), shown on each ship's card (mining ones in gold) and as a step in its working. Hypothetical pilots can have mining implants too, set per slot in their editor. Characters need to log in again once (the hub marks them) so Tetherworks can read implants. Implants in a pasted fit are kept but not used: they come from the pilot.
 - Fleet Planner: hypothetical pilots you name and keep, like "T1 Retriever" or "Max Hulk". Add one under Hypothetical pilots and set each skill with five squares, starting from all V, all 0 or a copy of one of your characters; the list shows only the skills that matter to your fits. Right-click a pilot to rename, edit, duplicate or delete it, or double-click its name to rename it. The All V pilot is now one of these, so you can rename or change it too.
 - Fleet Planner: pilots who lack the skills for their ship, a module, a rig, a drone, a crystal or a burst charge are now flagged. Their card in the Pilots list and their ship on the board get a terracotta "!", and the card says how many items they can't use. Hover the card for the missing skills, shown EVE's way with five squares, and click the ship for the same list on its card, where hovering a skill shows what needs it. These ships still count in the fleet's numbers, as if trained. Update game data once after updating, so Tetherworks knows the skill level each item needs.
 

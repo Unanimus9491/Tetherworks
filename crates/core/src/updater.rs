@@ -16,6 +16,10 @@ pub const ASSET_NAME: &str = "Tetherworks.exe";
 /// The exe's names before the renames. An update from a copy with one of these names installs
 /// as Tetherworks.exe beside it.
 const LEGACY_EXES: &[&str] = &["EVE-BPO-Tracker.exe", "Slipway.exe"];
+/// The app becomes Artifex Horizon at 1.0. This build already accepts that release's exe and
+/// finds the renamed repo, so it can update straight into 1.0 (see the rename plan).
+const NEXT_REPO: &str = "Unanimus9491/ArtifexHorizon";
+const NEXT_ASSET_NAME: &str = "ArtifexHorizon.exe";
 
 pub fn releases_page() -> String {
     format!("https://github.com/{REPO}/releases/latest")
@@ -70,10 +74,10 @@ fn pick_update(json: &str, current: &str) -> Result<Option<UpdateInfo>, String> 
     if r.draft || r.prerelease || !is_newer(&r.tag_name, current) {
         return Ok(None);
     }
-    let asset = r
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME))
+    // Prefer the post-rename exe; either one installs over the running copy under its own name.
+    let named = |n: &str| r.assets.iter().find(|a| a.name.eq_ignore_ascii_case(n));
+    let asset = named(NEXT_ASSET_NAME)
+        .or_else(|| named(ASSET_NAME))
         .ok_or_else(|| format!("Release {} has no {ASSET_NAME} attached yet. Try again in a few minutes.", r.tag_name))?;
     Ok(Some(UpdateInfo {
         version: r.tag_name.trim_start_matches(['v', 'V']).to_string(),
@@ -85,22 +89,27 @@ fn pick_update(json: &str, current: &str) -> Result<Option<UpdateInfo>, String> 
 
 /// Ok(None) = up to date (or no public release to compare against).
 pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let mut resp = match crate::net::api()
-        .get(&url)
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-    {
-        Ok(r) => r,
-        // No releases yet, or the repo isn't public.
-        Err(ureq::Error::StatusCode(404)) => return Ok(None),
-        // GitHub limits update checks per hour (the start-up check stays quiet about it).
-        Err(ureq::Error::StatusCode(403 | 429)) => return Err("GitHub is busy right now. Try again later.".into()),
-        Err(e) => return Err(crate::net::describe(&e, "GitHub")),
-    };
-    let text = resp.body_mut().read_to_string().map_err(|e| crate::net::describe(&e, "GitHub"))?;
-    pick_update(&text, VERSION)
+    // GitHub redirects a renamed repo, so REPO keeps working after the rename. NEXT_REPO is the
+    // fallback in case that redirect ever stops.
+    for repo in [REPO, NEXT_REPO] {
+        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let mut resp = match crate::net::api()
+            .get(&url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/vnd.github+json")
+            .call()
+        {
+            Ok(r) => r,
+            // No releases yet, or the repo isn't public (or isn't there): try the next name.
+            Err(ureq::Error::StatusCode(404)) => continue,
+            // GitHub limits update checks per hour (the start-up check stays quiet about it).
+            Err(ureq::Error::StatusCode(403 | 429)) => return Err("GitHub is busy right now. Try again later.".into()),
+            Err(e) => return Err(crate::net::describe(&e, "GitHub")),
+        };
+        let text = resp.body_mut().read_to_string().map_err(|e| crate::net::describe(&e, "GitHub"))?;
+        return pick_update(&text, VERSION);
+    }
+    Ok(None)
 }
 
 // ----------------------------------------------------------------------------- background work
@@ -327,6 +336,20 @@ mod tests {
         assert!(pick_update(no_asset, "0.3.2").is_err(), "release still building");
         let pre = r#"{"tag_name":"v0.5.0","prerelease":true,"assets":[]}"#;
         assert!(pick_update(pre, "0.3.2").unwrap().is_none());
+    }
+
+    #[test]
+    fn picks_renamed_asset_first() {
+        let only_next = r#"{"tag_name":"v1.0.0","assets":[
+            {"name":"ArtifexHorizon.exe","browser_download_url":"https://example.com/ArtifexHorizon.exe","size":1}]}"#;
+        assert_eq!(pick_update(only_next, "0.9.2").unwrap().unwrap().url, "https://example.com/ArtifexHorizon.exe");
+        let both = r#"{"tag_name":"v1.0.0","assets":[
+            {"name":"Tetherworks.exe","browser_download_url":"https://example.com/Tetherworks.exe","size":1},
+            {"name":"artifexhorizon.EXE","browser_download_url":"https://example.com/ArtifexHorizon.exe","size":2}]}"#;
+        let u = pick_update(both, "0.9.2").unwrap().unwrap();
+        assert_eq!((u.url.as_str(), u.size), ("https://example.com/ArtifexHorizon.exe", 2), "prefers the new name");
+        let other = r#"{"tag_name":"v1.0.0","assets":[{"name":"Something.exe","browser_download_url":"x","size":1}]}"#;
+        assert!(pick_update(other, "0.9.2").is_err());
     }
 
     /// Serves `body` once over plain HTTP on localhost.

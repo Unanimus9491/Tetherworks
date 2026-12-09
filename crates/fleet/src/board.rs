@@ -140,7 +140,16 @@ impl FleetTool {
     /// Everything about a fleet that changes its numbers (not where its ships sit, nor its target).
     pub(crate) fn fleet_key(&self, sh: &Shared, f: &Fleet) -> String {
         let ships: Vec<_> = f.ships.iter().map(|s| (s.id, s.pilot, s.fit, s.core, &s.holds, &s.bursts_off, &s.overrides, s.crystal, &s.charges)).collect();
-        format!("{}|{}|{:?}|{}|{}|{}", f.id, f.compress, ships, self.fits_gen, self.hypos_gen, std::sync::Arc::as_ptr(&sh.skills) as usize)
+        format!(
+            "{}|{}|{:?}|{}|{}|{}|{}",
+            f.id,
+            f.compress,
+            ships,
+            self.fits_gen,
+            self.hypos_gen,
+            std::sync::Arc::as_ptr(&sh.skills) as usize,
+            std::sync::Arc::as_ptr(&sh.implants) as usize
+        )
     }
 
     pub(crate) fn new_fleet(&mut self) {
@@ -536,7 +545,7 @@ impl FleetTool {
             PilotAct::Duplicate(id) => {
                 if let Some(h) = self.hypos.iter().find(|h| h.id == id).cloned() {
                     let name = pilots::free_name(&self.hypos, &format!("{} copy", h.name), false);
-                    let copy = Hypo { id: pilots::next_id(&self.hypos), name, levels: h.levels };
+                    let copy = Hypo { id: pilots::next_id(&self.hypos), name, levels: h.levels, implants: h.implants };
                     self.hypos.push(copy);
                     self.hypos_changed = true;
                 }
@@ -854,16 +863,15 @@ impl FleetTool {
         egui::Area::new(egui::Id::unique(("fleet_card", ship.id))).order(egui::Order::Foreground).fixed_pos(pos2(x, y)).constrain_to(board).show(
             ui.ctx(),
             |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(29, 27, 26, 245))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x4a, 0x45, 0x40)))
-                    .corner_radius(12)
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(140) })
-                    .show(ui, |ui| {
+                let shadow = egui::epaint::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(140) };
+                egui::Frame::new().shadow(shadow).corner_radius(frame_radius(12)).show(ui, |ui| {
+                    let fill = Color32::from_rgba_unmultiplied(29, 27, 26, 245);
+                    let stroke = Stroke::new(1.0, Color32::from_rgb(0x4a, 0x45, 0x40));
+                    card_frame(ui, fill, stroke, egui::Margin::symmetric(12, 10), 0.0, |ui| {
                         ui.set_width(w - 24.0);
                         self.card_body(ui, sh, d, fi, k, &ship, r, res);
                     });
+                });
             },
         );
     }
@@ -953,6 +961,9 @@ impl FleetTool {
         });
         if k >= self.fleets[fi].ships.len() || self.fleets[fi].ships[k].id != ship.id {
             return; // removed
+        }
+        if let Some(fit) = &r.fit {
+            implants_line(ui, sh, d, ship.pilot, &fit.implants);
         }
         // crystals: per ship, since pilots' skills differ
         if r.fit.as_ref().is_some_and(|f| f.modules.iter().any(|m| crate::fits::takes_crystals(d, m.type_id))) {
@@ -1091,7 +1102,7 @@ impl FleetTool {
                         egui::Button::new(txt)
                             .fill(Color32::from_rgb(0x1d, 0x1b, 0x1a))
                             .stroke(Stroke::new(1.0, Color32::from_rgb(0x3d, 0x38, 0x34)))
-                            .corner_radius(8),
+                            .corner_radius(frame_radius(8)),
                     );
                     let tip = format!("{}{} · click to type over", c.source, if c.overridden { " (typed over)" } else { "" });
                     if b.on_hover_text(tip).clicked() {
@@ -1294,11 +1305,15 @@ impl FleetTool {
 /// Each pilot's skills: a character's synced ones (None if not synced), a hypothetical pilot's, or all V.
 pub(crate) fn pilots<'a>(d: &'a DogmaData, sh: &Shared, hypos: &[Hypo]) -> impl Fn(PilotRef) -> Option<Pilot> + 'a {
     let skills = sh.skills.clone();
+    let implants = sh.implants.clone();
     let hypos = hypos.to_vec();
     move |p: PilotRef| match p {
         PilotRef::AllV => Some(d.pilot_all(5)),
         PilotRef::Hypo(id) => Some(hypos.iter().find(|h| h.id == id).map_or_else(|| d.pilot_all(5), |h| h.pilot(d))),
-        PilotRef::Character(id) => skills.get(&id).map(|s| Pilot { skills: s.levels.iter().map(|(k, v)| (*k, *v)).collect() }),
+        PilotRef::Character(id) => skills.get(&id).map(|s| Pilot {
+            skills: s.levels.iter().map(|(k, v)| (*k, *v)).collect(),
+            implants: implants.get(&id).cloned().unwrap_or_default(),
+        }),
     }
 }
 
@@ -1403,12 +1418,23 @@ fn dashed_row(ui: &mut Ui, text: &str) -> egui::Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// A card in the current card style, full width.
 pub(crate) fn panel(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
-    egui::Frame::new().fill(CHARCOAL).stroke(Stroke::new(1.0, BORDER)).corner_radius(12).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+    panel_min(ui, 0.0, body);
+}
+
+/// A card at least `min_height` tall inside. Returns the height its content needed, so cards in a
+/// row can be made the same height next frame.
+pub(crate) fn panel_min(ui: &mut Ui, min_height: f32, body: impl FnOnce(&mut Ui)) -> f32 {
+    let natural = card_frame(ui, CHARCOAL, Stroke::new(1.0, BORDER), egui::Margin::symmetric(16, 12), min_height, |ui| {
         ui.set_width(ui.available_width());
+        let top = ui.cursor().top();
         body(ui);
-    });
+        ui.cursor().top() - top
+    })
+    .inner;
     ui.add_space(10.0);
+    natural
 }
 
 pub(crate) fn row(ui: &mut Ui, left: &str, right: &str, col: Color32) {
@@ -1501,7 +1527,8 @@ fn missing_tip(ui: &mut Ui, d: &DogmaData, name: &str, missing: &[Missing]) {
 /// The ship card's box: the pill, a row per missing skill (hover = the items needing it), and a note
 /// that the ship still counts.
 fn missing_box(ui: &mut Ui, d: &DogmaData, missing: &[Missing], test: bool) {
-    let frame = egui::Frame::new().fill(WARN_BG).stroke(Stroke::new(1.0, ATTENTION.gamma_multiply(0.45))).corner_radius(8).inner_margin(egui::Margin::same(8));
+    let edge = Stroke::new(1.0, ATTENTION.gamma_multiply(0.45));
+    let frame = egui::Frame::new().fill(WARN_BG).stroke(edge).corner_radius(frame_radius(8)).inner_margin(egui::Margin::same(8));
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 3.0;
@@ -1522,5 +1549,57 @@ fn missing_box(ui: &mut Ui, d: &DogmaData, missing: &[Missing], test: bool) {
         }
         ui.add_space(2.0);
         ui.label(RichText::new("Still counted in the fleet's numbers, as if trained.").font(font(11.0)).color(MUTED));
+    });
+}
+
+// ------------------------------------------------------------------- Implants
+
+/// The ship card's implants line: names in a row (hover: one per line with its slot). A character
+/// whose login predates the implants permission is asked to log in again.
+fn implants_line(ui: &mut Ui, sh: &Shared, d: &DogmaData, pilot: PilotRef, implants: &[u32]) {
+    let old_login = match pilot {
+        PilotRef::Character(id) => {
+            sh.accounts.iter().any(|a| a.character_id == id && a.missing_scopes.iter().any(|s| s == tetherworks_core::esi::SCOPE_IMPLANTS))
+        }
+        _ => false,
+    };
+    let mut sorted: Vec<(u8, u32)> = implants.iter().map(|t| (d.implant_slot(*t).unwrap_or(0), *t)).collect();
+    sorted.sort();
+    let mining = crate::pilots::mining_implant_set(d);
+    let is_mining = |t: &u32| mining.contains(t);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let p = ui.painter();
+    shape_fill(p, r, 6.0, CUT_SMALL, Color32::from_rgb(0x26, 0x23, 0x21));
+    let lead = p.text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, "Implants", font_bold(12.0), GOLD_PALE);
+    let room = r.right() - lead.right() - 14.0;
+    // mining implants first, in gold, so a cut-off line still shows them; the rest muted
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |text: &str, colour: Color32| job.append(text, 0.0, egui::TextFormat::simple(font(12.0), colour));
+    if old_login {
+        add("log in again to read them", GOLD);
+    } else if sorted.is_empty() {
+        add("none", MUTED);
+    } else {
+        let names = |m: bool| -> Vec<String> { sorted.iter().filter(|(_, t)| is_mining(t) == m).map(|(_, t)| d.name(*t)).collect() };
+        let (gold, rest) = (names(true), names(false));
+        add(&gold.join(", "), GOLD);
+        if !gold.is_empty() && !rest.is_empty() {
+            add(", ", MUTED);
+        }
+        add(&rest.join(", "), MUTED);
+    }
+    job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('\u{2026}') };
+    let g = p.layout_job(job);
+    p.galley(pos2(lead.right() + 6.0, r.center().y - g.size().y / 2.0), g, TEXT);
+    if old_login || sorted.is_empty() {
+        return;
+    }
+    resp.on_hover_ui(|ui| {
+        let from = if matches!(pilot, PilotRef::Character(_)) { "Active clone, as of the last sync" } else { "Set in the pilot's skill editor" };
+        ui.label(RichText::new(from).font(font(11.5)).color(MUTED));
+        for (slot, t) in &sorted {
+            let colour = if is_mining(t) { GOLD } else { TEXT };
+            ui.label(RichText::new(format!("Slot {slot} \u{b7} {}", d.name(*t))).font(font(12.0)).color(colour));
+        }
     });
 }

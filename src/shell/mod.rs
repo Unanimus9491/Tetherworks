@@ -302,6 +302,13 @@ impl TetherworksApp {
             }
             skills.retain(|id, _| sh.accounts.iter().any(|a| a.character_id == *id));
             esi::save_skills(&esi::skills_path(&sh.dir), &sh.skills);
+            // implants: the same way (characters without the permission keep none)
+            let implants = Arc::make_mut(&mut sh.implants);
+            for (id, i) in &r.implants {
+                implants.insert(*id, i.clone());
+            }
+            implants.retain(|id, _| sh.accounts.iter().any(|a| a.character_id == *id));
+            esi::save_implants(&esi::implants_path(&sh.dir), &sh.implants);
             // PI colonies: the same way
             let colonies = Arc::make_mut(&mut sh.colonies);
             for (id, c) in &r.colonies {

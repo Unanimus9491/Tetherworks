@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use tetherworks_core::dogma::{DogmaData, Func, Pilot};
 
-use crate::fits::SavedFit;
+use crate::fits::{self, SavedFit};
 use crate::fleets::{Fleet, PilotRef};
 
 pub const PILOTS_FILE: &str = "fleet_pilots.json";
@@ -20,11 +20,14 @@ pub struct Hypo {
     /// Skills below V (anything not listed is at V).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub levels: BTreeMap<u32, u8>,
+    /// Implants (mining ones, at most one per slot).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub implants: Vec<u32>,
 }
 
 impl Hypo {
     pub fn new(id: u64, name: String) -> Self {
-        Hypo { id, name, levels: BTreeMap::new() }
+        Hypo { id, name, levels: BTreeMap::new(), implants: vec![] }
     }
 
     /// Their skills: every skill at V, then the ones set lower.
@@ -33,6 +36,7 @@ impl Hypo {
         for (s, l) in &self.levels {
             p.skills.insert(*s, *l);
         }
+        p.implants = self.implants.clone();
         p
     }
 
@@ -55,10 +59,15 @@ impl Hypo {
 
     /// The line under the name in the sidebar.
     pub fn note(&self) -> String {
-        match self.below_v() {
-            0 => "Hypothetical · all V".into(),
-            1 => "Hypothetical · 1 skill below V".into(),
+        let skills = match self.below_v() {
+            0 => "Hypothetical · all V".to_string(),
+            1 => "Hypothetical · 1 skill below V".to_string(),
             n => format!("Hypothetical · {n} skills below V"),
+        };
+        match self.implants.len() {
+            0 => skills,
+            1 => format!("{skills} · 1 implant"),
+            n => format!("{skills} · {n} implants"),
         }
     }
 
@@ -158,6 +167,64 @@ pub fn planner_skills(d: &DogmaData, fits: &[SavedFit]) -> Vec<u32> {
     v
 }
 
+/// The implants that change a mining number, by slot. An implant counts when one of its effects
+/// changes:
+/// - mining amount, crit chance or bonus, or residue, on anything (Highwall, Michi's…)
+/// - the cycle time of items needing a mining laser, harvester or mining drone skill (Yeti on ice
+///   harvesters, gas implants)
+/// - the strength of items needing a mining burst skill (mindlinks)
+///
+/// Range, attributes and the rest don't change what the planner works out, so slots holding only
+/// those (the Harvest set, for one) aren't listed.
+pub fn mining_implants(d: &DogmaData) -> BTreeMap<u8, Vec<u32>> {
+    let ids = |names: &[&str]| -> Vec<u32> { names.iter().filter_map(|n| d.attr(n)).collect() };
+    let numbers = ids(&["miningAmount", "miningCritChance", "miningCritBonusYield", "miningWasteProbability", "miningWastedVolumeMultiplier"]);
+    let cycle = ids(&["duration"]);
+    let strength = ids(&["warfareBuff1Value", "warfareBuff2Value", "warfareBuff3Value", "warfareBuff4Value"]);
+    let skills_of = |keep: &dyn Fn(u32) -> bool| -> BTreeSet<u32> {
+        d.types.keys().filter(|t| keep(**t)).flat_map(|t| d.required_skills(*t)).map(|(s, _)| s).collect()
+    };
+    let mining_skills = skills_of(&|t| d.base(t, "miningAmount").is_some_and(|v| v > 0.0));
+    let burst_skills = skills_of(&|t| fits::is_mining_burst(d, t));
+    let filtered_on = |m: &tetherworks_core::dogma::Modifier, set: &BTreeSet<u32>| {
+        matches!(m.func, Func::LocationSkill | Func::OwnerSkill) && m.skill.is_some_and(|k| k > 0 && set.contains(&(k as u32)))
+    };
+    let mut out: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
+    for (&t, info) in &d.types {
+        let Some(slot) = d.implant_slot(t) else { continue };
+        let counts = info.effects.iter().filter_map(|e| d.effects.get(e)).flat_map(|e| &e.mods).any(|m| {
+            numbers.contains(&m.modified)
+                || cycle.contains(&m.modified) && filtered_on(m, &mining_skills)
+                || strength.contains(&m.modified) && filtered_on(m, &burst_skills)
+        });
+        if counts {
+            out.entry(slot).or_default().push(t);
+        }
+    }
+    for v in out.values_mut() {
+        v.sort_by_cached_key(|t| d.name(*t));
+    }
+    out
+}
+
+/// Every mining implant (see `mining_implants`), worked out once per game data and kept.
+pub fn mining_implant_set(d: &DogmaData) -> std::sync::Arc<std::collections::HashSet<u32>> {
+    use std::sync::{Arc, Mutex};
+    type Cache = Option<((usize, usize), Arc<std::collections::HashSet<u32>>)>;
+    static CACHE: Mutex<Cache> = Mutex::new(None);
+    // the game data's address and size: a new download is a new DogmaData
+    let key = (d as *const DogmaData as usize, d.types.len());
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, set)) = c.as_ref()
+        && *k == key
+    {
+        return set.clone();
+    }
+    let set: Arc<std::collections::HashSet<u32>> = Arc::new(mining_implants(d).into_values().flatten().collect());
+    *c = Some((key, set.clone()));
+    set
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +287,45 @@ mod tests {
             }
         }
         assert!(list.len() < d.skills().count() / 3, "{} of {}", list.len(), d.skills().count());
+    }
+
+    #[test]
+    fn mining_implants_by_slot() {
+        let mut d = data();
+        // the test game data has no implants: make two (a Highwall-like one and an attribute implant)
+        let slot_attr = 331;
+        d.attrs.insert(slot_attr, tetherworks_core::dogma::AttrInfo { name: "implantness".into(), default: 0.0, stackable: true });
+        let astro = d.type_by_name("Astrogeology").unwrap();
+        let mut yieldy = d.types[&astro].clone();
+        yieldy.name = "Test Mining Implant".into();
+        yieldy.attrs = vec![(slot_attr, 10.0)];
+        let mut plain = yieldy.clone();
+        plain.name = "Test Memory Augmentation".into();
+        plain.effects = vec![];
+        plain.attrs = vec![(slot_attr, 4.0)];
+        // a Harvest-like one: laser range on modules needing Mining, which the planner doesn't use
+        let range = d.attr("maxRange").expect("maxRange");
+        let mut harvest = plain.clone();
+        harvest.name = "Test Harvest Alpha".into();
+        harvest.attrs = vec![(slot_attr, 1.0)];
+        let e = d.types[&astro].effects.iter().copied().find(|e| d.effects[e].mods.iter().any(|m| m.func == Func::LocationSkill)).unwrap();
+        let mut fx = d.effects[&e].clone();
+        for m in &mut fx.mods {
+            m.modified = range;
+        }
+        d.effects.insert(990_100, fx);
+        harvest.effects = vec![990_100];
+        d.types.insert(990_001, yieldy);
+        d.types.insert(990_002, plain);
+        d.types.insert(990_003, harvest);
+        let m = mining_implants(&d);
+        assert_eq!(m.get(&10), Some(&vec![990_001]));
+        assert!(!m.contains_key(&4), "an implant that changes no mining number isn't listed");
+        assert!(!m.contains_key(&1), "laser range doesn't change the planner's numbers");
+        assert!(mining_implant_set(&d).contains(&990_001) && !mining_implant_set(&d).contains(&990_003));
+        let mut h = Hypo::new(1, "Max Hulk".into());
+        h.implants = vec![990_001];
+        assert_eq!(h.pilot(&d).implants, vec![990_001]);
+        assert_eq!(h.note(), "Hypothetical · all V · 1 implant");
     }
 }

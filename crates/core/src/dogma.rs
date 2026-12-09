@@ -75,6 +75,7 @@ pub const MINING_ATTRS: &[&str] = &[
     "requiredSkill4Level",
     "requiredSkill5Level",
     "requiredSkill6Level",
+    "implantness",
 ];
 
 /// Item categories kept (by name): everything that can be fitted, loaded, launched, plugged in or trained.
@@ -274,7 +275,7 @@ impl DogmaData {
 
     /// A pilot with every skill at `level`.
     pub fn pilot_all(&self, level: u8) -> Pilot {
-        Pilot { skills: self.skills().map(|s| (s, level)).collect() }
+        Pilot { skills: self.skills().map(|s| (s, level)).collect(), implants: vec![] }
     }
 
     pub fn group_name(&self, type_id: u32) -> &str {
@@ -317,6 +318,11 @@ impl DogmaData {
             .collect();
         v.sort_by_cached_key(|t| self.name(*t).to_lowercase());
         v
+    }
+
+    /// An implant's slot (1–10), from `implantness`.
+    pub fn implant_slot(&self, type_id: u32) -> Option<u8> {
+        self.base(type_id, "implantness").filter(|v| (1.0..=10.0).contains(v)).map(|v| v as u8)
     }
 
     /// The skills an item needs (its own requiredSkill1–6 at their levels), as (skill, level). Game data
@@ -748,10 +754,12 @@ impl Builder {
 
 // ----------------------------------------------------------------------------- the engine
 
-/// A pilot's trained skills (missing = untrained).
+/// A pilot's trained skills (missing = untrained) and the implants in their head.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pilot {
     pub skills: HashMap<u32, u8>,
+    /// Implant type IDs. Tools put these in the fit (`Fit::implants`) when the pilot flies it.
+    pub implants: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
