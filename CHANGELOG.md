@@ -3,7 +3,7 @@
 What's new in each version of Tetherworks (called Slipway before 0.7.0). The app shows these under Help › What's new, and each GitHub
 release uses its version's section. Newest first; one `## <version>` heading per release.
 
-## Unreleased
+## 0.9.3
 - The hub is now a grid you arrange. Every tool tile, character and link sits on cells and stays where you drop it, so a big screen can show everything at once, laid out your way. Drag anything to move it, and drop it on another item to swap the two. Drag an item's bottom-right corner to resize it, or right-click it to pick a size: tools from 1×1 up to 4×2 and 3×3, characters and links from 1×1 to 3×1 (characters 2×2 too). At 1×1 a tile is just its icon, with its name on hover.
 - Hub sections: Tools, EVE Characters and Links are now sections you can rename, reorder, add and remove, and anything can go in any section. Right-click a section's name (or click its ⋯) to set how many rows it has, or leave it on Auto, which fits what's in it. New characters and links appear beside their "+ Add" button.
 - Hub columns (in a section's menu, or Preferences): Auto stretches as many columns as fit across the window; Fit uses just enough for what you've placed; or pick a number. Fit and a set number keep tiles their natural width and centre the grid, so a compact layout sits in the middle of a big screen. While you drag, a spare row (and with Fit, a spare column) appears to drop into.
