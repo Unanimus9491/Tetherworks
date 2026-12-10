@@ -2447,6 +2447,7 @@ impl Tool for PiTool {
                 vec![(plans.to_string(), Tone::Bold), (if plans == 1 { " plan".into() } else { " plans".into() }, Tone::Muted)],
                 vec![(chars.to_string(), Tone::Bold), (" characters running PI".into(), Tone::Muted)],
             ],
+            feature: None,
         }
     }
 

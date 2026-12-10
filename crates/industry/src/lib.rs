@@ -10,6 +10,7 @@ use crate::canvas::{Action, PiSlot, View};
 use crate::plan::{BpChoice, BpKind, BpOption, Owned, Ownership, Plan, Shopping};
 use eframe::egui::{self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use tetherworks_core::esi;
+use tetherworks_core::tool::Feature;
 use tetherworks_core::gamedata::Entry;
 use tetherworks_core::icons::Icons;
 use tetherworks_core::motifs::Motif;
@@ -1923,6 +1924,63 @@ fn shopping_list(ui: &mut Ui, s: &Shopping, root: &plan::Node, sh: &Shared, icon
     act
 }
 
+impl IndustryTool {
+    /// The tile's lines about plans (and game data).
+    fn plans_summary(&self, sh: &Shared) -> Summary {
+        if sh.recipes.is_empty() {
+            return Summary {
+                dial: None,
+                lines: vec![vec![("Needs a game data update".into(), Tone::Gold)], vec![("Open it to download recipes.".into(), Tone::Muted)]],
+                feature: None,
+            };
+        }
+        if self.plans.is_empty() {
+            return Summary {
+                dial: None,
+                lines: vec![vec![("No plans yet".into(), Tone::Bold)], vec![("Pick a blueprint to start one.".into(), Tone::Muted)]],
+                feature: None,
+            };
+        }
+        let n = self.plans.len();
+        let mut lines = vec![vec![(n.to_string(), Tone::Bold), (format!(" saved plan{}", if n == 1 { "" } else { "s" }), Tone::Muted)]];
+        if let Some(last) = self.plans.iter().max_by_key(|p| p.edited) {
+            lines.push(vec![("Last: ".into(), Tone::Muted), (last.name.clone(), Tone::Pale)]);
+        }
+        Summary { dial: None, lines, feature: None }
+    }
+}
+
+/// The running manufacturing job that finishes next (not ready, paused or delivered).
+fn next_build(jobs: &[esi::Job], now: i64) -> Option<&esi::Job> {
+    jobs.iter()
+        .filter(|j| j.activity == esi::Activity::Manufacturing && j.status == "active" && j.end > now)
+        .min_by_key(|j| j.end)
+}
+
+/// What a job makes, "Procurer ×2" (the blueprint's name if the recipe isn't known).
+fn build_name(recipes: &tetherworks_core::recipes::Recipes, job: &esi::Job) -> String {
+    let name = match recipes.for_blueprint(job.type_id) {
+        Some(r) => recipes.name(r.product_id).to_string(),
+        None => recipes.name(job.type_id).trim_end_matches(" Blueprint").to_string(),
+    };
+    if job.runs > 1 { format!("{name} \u{d7}{}", job.runs) } else { name }
+}
+
+/// "3d 4h", "2h 14m", "12m" or "<1m".
+fn time_left(secs: i64) -> String {
+    let m = secs.max(0) / 60;
+    let (d, h, mm) = (m / 1440, m / 60 % 24, m % 60);
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {mm}m")
+    } else if mm > 0 {
+        format!("{mm}m")
+    } else {
+        "<1m".to_string()
+    }
+}
+
 impl Tool for IndustryTool {
     fn id(&self) -> &'static str {
         "industry"
@@ -2030,24 +2088,19 @@ impl Tool for IndustryTool {
     }
 
     fn summary(&self, sh: &Shared) -> Summary {
-        if sh.recipes.is_empty() {
-            return Summary {
-                dial: None,
-                lines: vec![vec![("Needs a game data update".into(), Tone::Gold)], vec![("Open it to download recipes.".into(), Tone::Muted)]],
-            };
+        let mut s = self.plans_summary(sh);
+        // the manufacturing job finishing next, on every character
+        let now = esi::now_unix();
+        if let Some(job) = next_build(&sh.jobs, now) {
+            // its ring and time left move on by the minute
+            sh.ctx.request_repaint_after(std::time::Duration::from_secs(30));
+            let what = build_name(&sh.recipes, job);
+            let left = time_left(job.end - now);
+            s.lines.insert(0, vec![("Next build ".into(), Tone::Muted), (left.clone(), Tone::Bold), (" \u{b7} ".into(), Tone::Muted), (what.clone(), Tone::Pale)]);
+            let frac = ((now - job.start) as f32 / (job.end - job.start).max(1) as f32).clamp(0.0, 1.0);
+            s.feature = Some(Feature::Progress { frac, centre: left, label: what });
         }
-        if self.plans.is_empty() {
-            return Summary {
-                dial: None,
-                lines: vec![vec![("No plans yet".into(), Tone::Bold)], vec![("Pick a blueprint to start one.".into(), Tone::Muted)]],
-            };
-        }
-        let n = self.plans.len();
-        let mut lines = vec![vec![(n.to_string(), Tone::Bold), (format!(" saved plan{}", if n == 1 { "" } else { "s" }), Tone::Muted)]];
-        if let Some(last) = self.plans.iter().max_by_key(|p| p.edited) {
-            lines.push(vec![("Last: ".into(), Tone::Muted), (last.name.clone(), Tone::Pale)]);
-        }
-        Summary { dial: None, lines }
+        s
     }
 
     fn modal_open(&self) -> bool {
@@ -2075,6 +2128,25 @@ impl Tool for IndustryTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_build_is_the_manufacturing_job_finishing_soonest() {
+        let job = |activity, status: &str, start, end| esi::Job { character: "A".into(), type_id: 1, activity, runs: 2, from_level: None, start, end, status: status.into() };
+        let jobs = vec![
+            job(esi::Activity::Manufacturing, "active", 0, 5_000),
+            job(esi::Activity::Manufacturing, "active", 0, 3_000),
+            job(esi::Activity::Copying, "active", 0, 1_000),
+            job(esi::Activity::Manufacturing, "ready", 0, 500),
+            job(esi::Activity::Manufacturing, "active", 0, 900),
+            job(esi::Activity::Manufacturing, "paused", 0, 1_200),
+        ];
+        assert_eq!(next_build(&jobs, 1_000).map(|j| j.end), Some(3_000), "not copying, ready, paused or already finished");
+        assert_eq!(next_build(&jobs, 6_000), None);
+        assert_eq!(time_left(3 * 86_400 + 4 * 3_600 + 59), "3d 4h");
+        assert_eq!(time_left(2 * 3_600 + 14 * 60 + 30), "2h 14m");
+        assert_eq!(time_left(12 * 60), "12m");
+        assert_eq!(time_left(20), "<1m");
+    }
 
     #[test]
     fn edited_wording() {

@@ -1598,7 +1598,7 @@ impl Tool for CollectionTool {
 
     fn summary(&self, sh: &Shared) -> Summary {
         if sh.entries.is_empty() {
-            return Summary { dial: None, lines: vec![vec![("No game data yet".into(), Tone::Muted)]] };
+            return Summary { dial: None, lines: vec![vec![("No game data yet".into(), Tone::Muted)]], feature: None };
         }
         let (counted, owned, full) = Self::hub_stats(&sh.entries, &self.coll);
         let frac = |n: usize| if counted > 0 { n as f32 / counted as f32 } else { 0.0 };
@@ -1616,7 +1616,7 @@ impl Tool for CollectionTool {
             }
             lines.push(l);
         }
-        Summary { dial: Some((frac(owned), frac(full))), lines }
+        Summary { dial: Some((frac(owned), frac(full))), lines, feature: None }
     }
 
     fn apply_sync(&mut self, r: &SyncResult) -> Option<String> {

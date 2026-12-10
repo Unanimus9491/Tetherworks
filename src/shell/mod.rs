@@ -2,6 +2,7 @@
 //! game data updates, app updates, and moving between the hub and a tool.
 
 mod hub;
+mod hub_grid;
 
 use tetherworks_core::{changelog, esi};
 use tetherworks_core::gamedata::{self as data, Progress};
@@ -697,6 +698,12 @@ impl TetherworksApp {
             Dialog::Preferences => {
                 let mut picked = None;
                 let mut anim_changed = None;
+                let mut hub_lock = self.hub.locked();
+                let was_locked = hub_lock;
+                let mut hub_reset = false;
+                let mut hub_cols = self.hub.columns();
+                let cols_before = hub_cols;
+                let cols_shown = self.hub.shown_cols();
                 let r = egui::Modal::new(egui::Id::unique("prefs")).show(ctx, |ui| {
                     ui.set_width(560.0);
                     ui.label(RichText::new("Preferences").font(font_bold(18.0)));
@@ -723,6 +730,38 @@ impl TetherworksApp {
                     {
                         anim_changed = Some(anim);
                     }
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("HUB").font(font_bold(11.0)).color(MUTED));
+                    ui.checkbox(&mut hub_lock, "Lock hub layout")
+                        .on_hover_text("Hub tiles, characters and links only click: no dragging, resizing or section editing");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Columns").color(MUTED));
+                        hub::columns_picker(ui, &mut hub_cols, cols_shown);
+                    });
+                    ui.label(RichText::new(hub::columns_hint(hub_cols)).color(MUTED).font(font(12.0)));
+                    ui.add_space(4.0);
+                    // reset asks once more before it puts everything back
+                    let confirm = egui::Id::unique("hub_reset_confirm");
+                    let asking = ui.ctx().data(|d| d.get_temp::<bool>(confirm)).unwrap_or(false);
+                    ui.horizontal(|ui| {
+                        if !asking {
+                            if shaped_button(ui, "Reset hub layout", false, 28.0)
+                                .on_hover_text("Put every tile, character and link back where they start, in Tools, EVE Characters and Links")
+                                .clicked()
+                            {
+                                ui.ctx().data_mut(|d| d.insert_temp(confirm, true));
+                            }
+                        } else {
+                            ui.label(RichText::new("Put everything back in Tools, EVE Characters and Links?").color(MUTED).font(font(12.0)));
+                            if shaped_button(ui, "Reset", true, 28.0).clicked() {
+                                hub_reset = true;
+                                ui.ctx().data_mut(|d| d.remove::<bool>(confirm));
+                            }
+                            if shaped_button(ui, "Cancel", false, 28.0).clicked() {
+                                ui.ctx().data_mut(|d| d.remove::<bool>(confirm));
+                            }
+                        }
+                    });
                     ui.add_space(12.0);
                     let mut close = false;
                     ui.horizontal(|ui| {
@@ -742,6 +781,15 @@ impl TetherworksApp {
                 if picked.is_some() || anim_changed.is_some() {
                     self.store_own_settings();
                     self.sh.settings.save();
+                }
+                if hub_lock != was_locked {
+                    self.hub.set_locked(&mut self.sh, hub_lock);
+                }
+                if hub_cols != cols_before {
+                    self.hub.set_columns(&mut self.sh, hub_cols);
+                }
+                if hub_reset {
+                    self.hub.reset_layout(&mut self.sh);
                 }
                 close = r.inner || r.should_close();
             }

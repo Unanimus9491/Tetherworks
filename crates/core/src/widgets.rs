@@ -136,12 +136,19 @@ pub fn shaped_button(ui: &mut Ui, label: &str, on: bool, height: f32) -> egui::R
 
 /// Progress dial: outer ring = owned (pale gold), inner ring = fully researched (gold), % owned in the middle.
 pub fn paint_dial(p: &egui::Painter, c: Pos2, owned: f32, full: f32, complete: bool) {
-    p.circle_stroke(c, DIAL_R, Stroke::new(6.0, SLOT));
-    paint_arc(p, c, DIAL_R, owned, Stroke::new(6.0, GOLD_PALE));
-    p.circle_stroke(c, DIAL_INNER_R, Stroke::new(4.0, SLOT));
-    paint_arc(p, c, DIAL_INNER_R, full, Stroke::new(4.0, GOLD));
+    paint_dial_r(p, c, DIAL_R, owned, full, complete);
+}
+
+/// The progress dial at outer radius `r`: rings, gap and % all scale with it (DIAL_R = the usual size).
+pub fn paint_dial_r(p: &egui::Painter, c: Pos2, r: f32, owned: f32, full: f32, complete: bool) {
+    let k = r / DIAL_R;
+    paint_arc(p, c, r, 1.0, Stroke::new(6.0 * k, SLOT));
+    paint_arc(p, c, r, owned, Stroke::new(6.0 * k, GOLD_PALE));
+    let inner = DIAL_INNER_R * k;
+    paint_arc(p, c, inner, 1.0, Stroke::new(4.0 * k, SLOT));
+    paint_arc(p, c, inner, full, Stroke::new(4.0 * k, GOLD));
     let pct = (owned * 100.0).floor() as u32;
-    p.text(c, Align2::CENTER_CENTER, format!("{pct}%"), font_bold(11.5), if complete { GOLD } else { TEXT });
+    p.text(c, Align2::CENTER_CENTER, format!("{pct}%"), font_bold(11.5 * k), if complete { GOLD } else { TEXT });
 }
 
 /// "X / Y owned" and "N researched", each with a dot in its dial colour. `at` is the first line's left middle.
@@ -162,7 +169,10 @@ pub fn paint_arc(p: &egui::Painter, c: Pos2, r: f32, frac: f32, stroke: Stroke) 
         return;
     }
     if frac >= 1.0 {
-        p.circle_stroke(c, r, stroke);
+        // a closed path, centred on `r` like the arcs (circle_stroke draws outside the radius,
+        // which left the arcs sitting off their tracks)
+        let pts: Vec<Pos2> = (0..96).map(|k| c + vec2((k as f32 / 96.0 * std::f32::consts::TAU).cos(), (k as f32 / 96.0 * std::f32::consts::TAU).sin()) * r).collect();
+        p.add(egui::Shape::closed_line(pts, stroke));
         return;
     }
     let n = ((96.0 * frac).ceil() as usize).max(2);

@@ -14,6 +14,17 @@ pub struct Summary {
     pub dial: Option<(f32, f32)>,
     /// Stat lines beside the dial, each made of styled pieces.
     pub lines: Vec<Vec<(String, Tone)>>,
+    /// The one thing a narrow (one-cell-wide, two-tall) hub tile shows under its name.
+    pub feature: Option<Feature>,
+}
+
+/// A narrow hub tile's picture.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Feature {
+    /// A ring filled to `frac` (0..=1) with `centre` in it (e.g. time left) and `label` under it.
+    Progress { frac: f32, centre: String, label: String },
+    /// A big `value`, its `unit` under it, then `label`.
+    Figure { value: String, unit: String, label: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

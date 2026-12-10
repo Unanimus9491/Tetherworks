@@ -263,7 +263,12 @@ impl Icons {
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok((key, img)) = self.results.try_recv() {
             let slot = match img {
-                Some(img) => Slot::Ready(ctx.load_texture(&key, img, TextureOptions::LINEAR)),
+                Some(img) => {
+                    // small website icons are drawn at whole multiples of their pixels (see the
+                    // hub's links), so they stay crisp instead of smudged
+                    let small = key.starts_with("site_") && img.size[0].max(img.size[1]) < 48;
+                    Slot::Ready(ctx.load_texture(&key, img, if small { TextureOptions::NEAREST } else { TextureOptions::LINEAR }))
+                }
                 None => Slot::Failed, // don't retry this session
             };
             self.slots.insert(key, slot);

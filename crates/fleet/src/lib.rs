@@ -21,7 +21,7 @@ use tetherworks_core::gamedata::{atomic_write, load_or_set_aside};
 use tetherworks_core::settings::Settings;
 use tetherworks_core::shared::{Request, Shared};
 use tetherworks_core::theme::*;
-use tetherworks_core::tool::{Icon, Stage, Summary, Tone, Tool};
+use tetherworks_core::tool::{Feature, Icon, Stage, Summary, Tone, Tool};
 use tetherworks_core::widgets::*;
 
 use fits::{FITS_FILE, Role, SavedFit};
@@ -114,6 +114,8 @@ pub struct FleetTool {
     work_open: bool,
     editing: Option<board::Editing>,
     cache: Option<(String, FleetResult)>,
+    /// The hub tile's best fully-flyable fleet, worked out again only when something changes.
+    best: std::sync::Mutex<Option<(String, BestFleet)>>,
     target_search: String,
     confirm_delete_fleet: Option<u64>,
     fleets_changed: bool,
@@ -188,6 +190,7 @@ impl FleetTool {
             work_open: sh.settings.get::<bool>("fleet_working").unwrap_or(false),
             editing: None,
             cache: None,
+            best: std::sync::Mutex::new(None),
             target_search: String::new(),
             confirm_delete_fleet: None,
             fleets_changed: fleets_moved,
@@ -894,6 +897,47 @@ fn no_data(ui: &mut Ui, sh: &mut Shared) {
     });
 }
 
+/// The hub tile's best fleet: (m³/h, fleet name), if any.
+type BestFleet = Option<(f64, String)>;
+
+impl FleetTool {
+    /// The fleet with the most m³/h that your own characters can fully fly: every ship has a fit
+    /// and a character pilot (not a hypothetical one) with every skill its hull, modules and charges
+    /// need. Cached until fleets, fits, pilots, skills, implants or game data change.
+    fn best_fleet(&self, sh: &Shared) -> Option<(f64, String)> {
+        let d = sh.dogma.clone();
+        if d.is_empty() {
+            return None;
+        }
+        let keys: Vec<String> = self.fleets.iter().map(|f| self.fleet_key(sh, f)).collect();
+        let key = format!("{}|{}", Arc::as_ptr(&d) as usize, keys.join(";"));
+        let mut cache = self.best.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, v)) = cache.as_ref()
+            && *k == key
+        {
+            return v.clone();
+        }
+        let pilot = board::pilots(&d, sh, &self.hypos);
+        let mut best: Option<(f64, String)> = None;
+        for f in &self.fleets {
+            if f.ships.is_empty() || !f.ships.iter().all(|s| matches!(s.pilot, PilotRef::Character(_))) {
+                continue;
+            }
+            let r = fleets::work(&d, f, &self.fits, &pilot, None);
+            let flyable = r.ships.len() == f.ships.len()
+                && f.ships.iter().zip(&r.ships).all(|(s, sr)| match (pilot(s.pilot), &sr.fit) {
+                    (Some(p), Some(fit)) => fleets::missing_skills(&d, fit, &p).is_empty(),
+                    _ => false,
+                });
+            if flyable && r.m3h > 0.0 && best.as_ref().is_none_or(|(m, _)| r.m3h > *m) {
+                best = Some((r.m3h, f.name.clone()));
+            }
+        }
+        *cache = Some((key, best.clone()));
+        best
+    }
+}
+
 impl Tool for FleetTool {
     fn id(&self) -> &'static str {
         "fleet"
@@ -963,16 +1007,23 @@ impl Tool for FleetTool {
         }
     }
 
-    fn summary(&self, _sh: &Shared) -> Summary {
+    fn summary(&self, sh: &Shared) -> Summary {
         let n = self.fits.len();
         let f = self.fleets.len();
-        Summary {
+        let mut s = Summary {
             dial: None,
             lines: vec![
                 vec![(f.to_string(), Tone::Bold), (if f == 1 { " fleet".into() } else { " fleets".into() }, Tone::Muted)],
                 vec![(n.to_string(), Tone::Bold), (if n == 1 { " fit".into() } else { " fits".into() }, Tone::Muted)],
             ],
+            feature: None,
+        };
+        if let Some((m3h, name)) = self.best_fleet(sh) {
+            let value = thousands(m3h.round() as u64);
+            s.lines.insert(0, vec![("Best ".into(), Tone::Muted), (value.clone(), Tone::Pale), (" m\u{b3}/h \u{b7} ".into(), Tone::Muted), (name.clone(), Tone::Bold)]);
+            s.feature = Some(Feature::Figure { value, unit: "m\u{b3}/h".into(), label: name });
         }
+        s
     }
 
     fn modal_open(&self) -> bool {
@@ -1090,6 +1141,26 @@ mod tests {
         tool.tab = Tab::Fits;
         tool.sel = Some(1);
         frame(vec![], &mut tool, &mut sh);
+        // the hub's best fleet: hypothetical pilots don't count
+        assert_eq!(tool.best_fleet(&sh), None);
+        let gd = sh.dogma.clone();
+        let mine = |level: u8| {
+            let mut skills = HashMap::new();
+            let levels = gd.pilot_all(level).skills.into_iter().collect();
+            skills.insert(7u64, tetherworks_core::esi::CharSkills { levels, total_sp: 0 });
+            Arc::new(skills)
+        };
+        for s in tool.fleets[0].ships.iter_mut() {
+            s.pilot = PilotRef::Character(7);
+            s.fit = Some(1);
+        }
+        assert_eq!(tool.best_fleet(&sh), None, "a character whose skills aren't synced");
+        sh.skills = mine(5);
+        let (m3h, name) = tool.best_fleet(&sh).expect("my own character, every skill at V");
+        assert!(m3h > 0.0);
+        assert_eq!(name, tool.fleets[0].name);
+        sh.skills = mine(0);
+        assert_eq!(tool.best_fleet(&sh), None, "can't fly the Porpoise");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
