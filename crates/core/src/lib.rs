@@ -2,6 +2,7 @@
 //! updates, shared widgets, and the [`tool::Tool`] interface.
 
 pub mod changelog;
+pub mod character;
 pub mod colonies;
 pub mod dogma;
 pub mod esi;

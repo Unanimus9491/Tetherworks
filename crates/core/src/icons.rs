@@ -29,7 +29,12 @@ struct Job {
     favicon: bool,
     /// Website icons: draw as a Solus Gold silhouette (else the site's own colours).
     gold: bool,
+    /// Fetch it again once the saved copy is this old (the old one is used if that fails).
+    max_age: Option<std::time::Duration>,
 }
+
+/// Characters can change their portrait, so it's fetched again each week.
+const PORTRAIT_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
 /// A site that had no usable icon isn't asked again for a week.
 const NO_ICON_RETRY: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
@@ -57,6 +62,23 @@ fn decode(bytes: &[u8]) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
 }
 
+/// Pictures are kept no bigger than this: plenty for a hub tile on a 4K screen.
+const PICTURE_MAX: u32 = 256;
+
+/// Reads a picture the user chose: as a PNG to save (shrunk if it's big), and to draw.
+pub fn read_picture(path: &std::path::Path) -> Result<(Vec<u8>, ColorImage), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Couldn't open that file: {e}"))?;
+    let mut img = image::load_from_memory(&bytes).map_err(|_| "Couldn't read that as a picture. Use a PNG, JPG, ICO or BMP.".to_string())?;
+    if img.width().max(img.height()) > PICTURE_MAX {
+        img = img.resize(PICTURE_MAX, PICTURE_MAX, image::imageops::FilterType::Lanczos3);
+    }
+    let img = img.to_rgba8();
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).map_err(|e| format!("Couldn't save that picture: {e}"))?;
+    let shown = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    Ok((png.into_inner(), shown))
+}
+
 fn download(url: &str, limit: u64) -> Option<Vec<u8>> {
     let mut resp = crate::net::icons().get(url).header("User-Agent", USER_AGENT).call().ok()?;
     let mut bytes = Vec::new();
@@ -68,14 +90,22 @@ fn fetch(job: &Job) -> Option<ColorImage> {
     if job.favicon {
         return fetch_favicon(job).map(|img| if job.gold { gold_silhouette(img) } else { img });
     }
-    if let Ok(bytes) = std::fs::read(&job.path)
-        && let Some(img) = decode(&bytes) {
-            return Some(img);
+    let saved = std::fs::read(&job.path).ok().and_then(|b| decode(&b)).map(|img| if job.gold { gold_silhouette(img) } else { img });
+    if job.url.is_empty() {
+        return saved; // a picture of the user's own: only ever on disk
+    }
+    let stale = |max| std::fs::metadata(&job.path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > max));
+    if saved.is_some() && !job.max_age.is_some_and(stale) {
+        return saved;
+    }
+    let fresh = download(&job.url, 4 * 1024 * 1024).and_then(|bytes| Some((decode(&bytes)?, bytes)));
+    match fresh {
+        Some((img, bytes)) => {
+            let _ = std::fs::write(&job.path, &bytes);
+            Some(img)
         }
-    let bytes = download(&job.url, 4 * 1024 * 1024)?;
-    let img = decode(&bytes)?;
-    let _ = std::fs::write(&job.path, &bytes);
-    Some(img)
+        None => saved,
+    }
 }
 
 /// A website's icon: `/favicon.ico`, else the icons its front page links to. Formats we can't
@@ -266,7 +296,7 @@ impl Icons {
                 Some(img) => {
                     // small website icons are drawn at whole multiples of their pixels (see the
                     // hub's links), so they stay crisp instead of smudged
-                    let small = key.starts_with("site_") && img.size[0].max(img.size[1]) < 48;
+                    let small = (key.starts_with("site_") || key.starts_with("link_")) && img.size[0].max(img.size[1]) < 48;
                     Slot::Ready(ctx.load_texture(&key, img, if small { TextureOptions::NEAREST } else { TextureOptions::LINEAR }))
                 }
                 None => Slot::Failed, // don't retry this session
@@ -291,6 +321,12 @@ impl Icons {
         self.get_keyed(format!("b{type_id}"), format!("https://images.evetech.net/types/{type_id}/bp?size=64"))
     }
 
+    /// A character's portrait. None while loading, or if it can't be had (draw their initials).
+    pub fn portrait(&mut self, character_id: u64) -> Option<&TextureHandle> {
+        let key = format!("portrait_{character_id}");
+        self.queue(key.clone(), key, format!("https://images.evetech.net/characters/{character_id}/portrait?size=256"), false, false, Some(PORTRAIT_AGE))
+    }
+
     /// A website's icon (cached on disk as `site_<host>`), for the hub's links: as a Solus Gold
     /// silhouette (`gold`) or in the site's own colours. None while loading or if the site has none
     /// we can draw.
@@ -299,21 +335,27 @@ impl Icons {
         let host = origin.split_once("://").map_or(origin.as_str(), |(_, h)| h).replace([':', '/', '\\'], "_");
         let file = format!("site_{host}");
         let key = format!("{file}{}", if gold { "" } else { "_colour" });
-        self.queue(key, file, origin, true, gold)
+        self.queue(key, file, origin, true, gold, None)
+    }
+
+    /// A link's own picture, saved in the icons folder as `<file>.png` (see `read_picture`).
+    pub fn picture(&mut self, file: &str, gold: bool) -> Option<&TextureHandle> {
+        let key = format!("{file}{}", if gold { "" } else { "_colour" });
+        self.queue(key, file.to_string(), String::new(), false, gold, None)
     }
 
     fn get_keyed(&mut self, key: String, url: String) -> Option<&TextureHandle> {
         let file = key.clone();
-        self.queue(key, file, url, false, false)
+        self.queue(key, file, url, false, false, None)
     }
 
-    fn queue(&mut self, key: String, file: String, url: String, favicon: bool, gold: bool) -> Option<&TextureHandle> {
+    fn queue(&mut self, key: String, file: String, url: String, favicon: bool, gold: bool, max_age: Option<std::time::Duration>) -> Option<&TextureHandle> {
         if !self.slots.contains_key(&key) {
             let path = self.dir.join(format!("{file}.png"));
             self.slots.insert(key.clone(), Slot::Loading);
             let (lock, cvar) = &*self.jobs;
             if let Ok(mut stack) = lock.lock() {
-                stack.push(Job { key: key.clone(), url, path, favicon, gold });
+                stack.push(Job { key: key.clone(), url, path, favicon, gold, max_age });
                 cvar.notify_one();
             }
         }
@@ -327,6 +369,23 @@ impl Icons {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_chosen_pictures() {
+        let dir = std::env::temp_dir().join(format!("tetherworks-pic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (big, small, text) = (dir.join("big.bmp"), dir.join("small.png"), dir.join("note.png"));
+        image::RgbaImage::from_pixel(1024, 512, image::Rgba([200, 10, 10, 255])).save_with_format(&big, image::ImageFormat::Bmp).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 0])).save(&small).unwrap();
+        std::fs::write(&text, "not a picture").unwrap();
+        let (png, shown) = read_picture(&big).unwrap();
+        assert_eq!(shown.size, [256, 128], "shrunk, keeping its shape");
+        assert_eq!(decode(&png).unwrap().size, [256, 128]);
+        assert_eq!(read_picture(&small).unwrap().1.size, [16, 16], "small ones aren't blown up");
+        assert!(read_picture(&text).is_err());
+        assert!(read_picture(&dir.join("gone.png")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn origins() {

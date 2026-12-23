@@ -6,6 +6,7 @@ mod hub_grid;
 
 use tetherworks_core::{changelog, esi};
 use tetherworks_core::gamedata::{self as data, Progress};
+use tetherworks_core::settings::Settings;
 use tetherworks_core::shared::{Request, Shared};
 use tetherworks_core::theme::*;
 use tetherworks_core::updater;
@@ -60,6 +61,18 @@ pub struct TetherworksApp {
     set_aside: Vec<String>,
 }
 
+/// Setting: start on the hub, whatever was open last.
+const HUB_ON_START: &str = "hub_on_start";
+
+/// The screen to start on: the tool used last time, or the hub if that's where you were ("hub",
+/// or nothing yet), or if "Always open the hub on start" is ticked.
+fn start_screen(settings: &Settings, find: impl Fn(&str) -> Option<usize>) -> Screen {
+    if settings.get::<bool>(HUB_ON_START).unwrap_or(false) {
+        return Screen::Hub;
+    }
+    settings.get::<String>("last_tool").and_then(|id| find(&id)).map(Screen::Tool).unwrap_or(Screen::Hub)
+}
+
 impl TetherworksApp {
     pub fn new(ctx: egui::Context) -> Self {
         let sh = Shared::new(ctx.clone());
@@ -84,12 +97,7 @@ impl TetherworksApp {
         } else {
             Dialog::None
         };
-        // Open the tool used last time, or the hub if that's where you were ("hub", or nothing yet).
-        let last: Option<String> = sh.settings.get("last_tool");
-        let mut screen = last
-            .and_then(|id| tools.iter().position(|t| t.id() == id && tetherworks_core::tool::usable(t.as_ref(), &sh)))
-            .map(Screen::Tool)
-            .unwrap_or(Screen::Hub);
+        let mut screen = start_screen(&sh.settings, |id| tools.iter().position(|t| t.id() == id && tetherworks_core::tool::usable(t.as_ref(), &sh)));
         let mut sh = sh;
         // A copy still called Slipway.exe (or EVE-BPO-Tracker.exe) renames itself to Tetherworks.exe.
         sh.updates.renamed_from = updater::rename_legacy_exe();
@@ -285,6 +293,13 @@ impl TetherworksApp {
             }
         }
         esi::save_accounts(&esi::accounts_path(&sh.dir), &sh.accounts);
+        // skill queues and worth stand on their own: kept even if something else didn't sync
+        if !r.info.is_empty() {
+            let info = Arc::make_mut(&mut sh.characters);
+            info.extend(r.info.iter().map(|(id, i)| (*id, i.clone())));
+            info.retain(|id, _| sh.accounts.iter().any(|a| a.character_id == *id));
+            tetherworks_core::character::save(&tetherworks_core::character::info_path(&sh.dir), &sh.characters);
+        }
         if r.synced.is_empty() {
             sh.sync_failed = true;
             sh.sync_status = "Sync failed".into();
@@ -446,6 +461,9 @@ impl TetherworksApp {
                 }
             });
             ui.menu_button("Characters", |ui| self.characters_menu(ui));
+            if self.screen == Screen::Hub {
+                ui.menu_button("Hub", |ui| hub::menu(ui, &self.sh, &self.tools, &mut self.hub));
+            }
             ui.menu_button("Help", |ui| {
                 if ui.button("Check for updates…").clicked() {
                     self.sh.updates.hidden = false;
@@ -524,7 +542,7 @@ impl TetherworksApp {
                     "Your browser should have opened EVE's login page. Pick a character and approve access \
                      to its blueprints, then come back here.",
                 );
-                ui.label(RichText::new("Tetherworks only asks to read blueprints. It can't see or change anything else.").color(MUTED));
+                ui.label(RichText::new("Tetherworks only reads: blueprints, jobs, skills, implants, colonies, wallet and assets. It never changes anything.").color(MUTED));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -701,6 +719,8 @@ impl TetherworksApp {
                 let mut hub_lock = self.hub.locked();
                 let was_locked = hub_lock;
                 let mut hub_reset = false;
+                let mut hub_start = self.sh.settings.get::<bool>(HUB_ON_START).unwrap_or(false);
+                let start_before = hub_start;
                 let mut hub_cols = self.hub.columns();
                 let cols_before = hub_cols;
                 let cols_shown = self.hub.shown_cols();
@@ -732,6 +752,8 @@ impl TetherworksApp {
                     }
                     ui.add_space(14.0);
                     ui.label(RichText::new("HUB").font(font_bold(11.0)).color(MUTED));
+                    ui.checkbox(&mut hub_start, "Always open the hub on start")
+                        .on_hover_text("Untick to start where you left off: the tool you used last, or the hub");
                     ui.checkbox(&mut hub_lock, "Lock hub layout")
                         .on_hover_text("Hub tiles, characters and links only click: no dragging, resizing or section editing");
                     ui.horizontal(|ui| {
@@ -746,7 +768,7 @@ impl TetherworksApp {
                     ui.horizontal(|ui| {
                         if !asking {
                             if shaped_button(ui, "Reset hub layout", false, 28.0)
-                                .on_hover_text("Put every tile, character and link back where they start, in Tools, EVE Characters and Links")
+                                .on_hover_text("Put every tile, character and link back where they start, hidden ones too, in Tools, EVE Characters and Links")
                                 .clicked()
                             {
                                 ui.ctx().data_mut(|d| d.insert_temp(confirm, true));
@@ -782,6 +804,10 @@ impl TetherworksApp {
                     self.store_own_settings();
                     self.sh.settings.save();
                 }
+                if hub_start != start_before {
+                    self.sh.settings.set(HUB_ON_START, hub_start);
+                    self.sh.settings.save();
+                }
                 if hub_lock != was_locked {
                     self.hub.set_locked(&mut self.sh, hub_lock);
                 }
@@ -796,7 +822,7 @@ impl TetherworksApp {
             Dialog::About => {
                 let mut open_folder = false;
                 let r = egui::Modal::new(egui::Id::unique("about")).show(ctx, |ui| {
-                    ui.set_width(400.0);
+                    ui.set_width(450.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(data::APP_NAME).font(font_bold(18.0)));
                         ui.label(RichText::new(format!("v{}", data::VERSION)).font(font_bold(14.0)).color(GOLD));
@@ -812,6 +838,8 @@ impl TetherworksApp {
                             .color(MUTED)
                             .font(font(11.5)),
                     );
+                    ui.add_space(6.0);
+                    ui.label(hub::donate_text(ui.available_width()));
                     ui.add_space(10.0);
                     let mut close = false;
                     ui.horizontal(|ui| {
@@ -924,5 +952,29 @@ impl eframe::App for TetherworksApp {
         for t in &mut self.tools {
             t.save();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starts_on_the_hub_or_the_last_tool() {
+        let dir = std::env::temp_dir().join(format!("tetherworks-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Settings::load(&dir);
+        let find = |id: &str| (id == "industry").then_some(1);
+        assert_eq!(start_screen(&s, find), Screen::Hub, "first run");
+        s.set("last_tool", "industry");
+        assert_eq!(start_screen(&s, find), Screen::Tool(1));
+        s.set(HUB_ON_START, true);
+        assert_eq!(start_screen(&s, find), Screen::Hub);
+        assert_eq!(s.get::<String>("last_tool").as_deref(), Some("industry"), "still remembered");
+        s.set(HUB_ON_START, false);
+        assert_eq!(start_screen(&s, find), Screen::Tool(1));
+        s.set("last_tool", "gone");
+        assert_eq!(start_screen(&s, find), Screen::Hub);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

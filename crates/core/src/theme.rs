@@ -274,6 +274,43 @@ pub fn card_frame<R>(
     resp
 }
 
+/// A picture filling the shape of a panel in the current style.
+pub fn shape_image(p: &egui::Painter, r: egui::Rect, radius: f32, cut: f32, texture: egui::TextureId) {
+    let style = card_style();
+    let pts = if style == CardStyle::Rounded { rounded_outline(r, radius) } else { outline(style, r, cut) };
+    polygon_image(p, r, pts, texture);
+}
+
+/// A round picture.
+pub fn circle_image(p: &egui::Painter, c: egui::Pos2, radius: f32, texture: egui::TextureId) {
+    let r = egui::Rect::from_center_size(c, egui::Vec2::splat(radius * 2.0));
+    polygon_image(p, r, rounded_outline(r, radius), texture);
+}
+
+fn rounded_outline(r: egui::Rect, radius: f32) -> Vec<egui::Pos2> {
+    const STEPS: usize = 12; // a quarter turn
+    let k = radius.min(r.width() / 2.0).min(r.height() / 2.0);
+    let inner = r.shrink(k);
+    [inner.right_bottom(), inner.left_bottom(), inner.left_top(), inner.right_top()]
+        .iter()
+        .enumerate()
+        .flat_map(|(q, c)| (0..=STEPS).map(move |i| *c + k * egui::Vec2::angled((q as f32 + i as f32 / STEPS as f32) * std::f32::consts::FRAC_PI_2)))
+        .collect()
+}
+
+/// `texture` stretched over `r`, cut to the convex outline `pts`.
+fn polygon_image(p: &egui::Painter, r: egui::Rect, pts: Vec<egui::Pos2>, texture: egui::TextureId) {
+    let mut m = egui::Mesh::with_texture(texture);
+    let vertex = |at: egui::Pos2| egui::epaint::Vertex { pos: at, uv: ((at - r.min) / r.size()).to_pos2(), color: Color32::WHITE };
+    m.vertices.push(vertex(r.center()));
+    m.vertices.extend(pts.iter().map(|&at| vertex(at)));
+    let n = pts.len() as u32;
+    for i in 0..n {
+        m.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    p.add(m);
+}
+
 pub fn shape_fill(p: &egui::Painter, r: egui::Rect, radius: f32, cut: f32, fill: Color32) {
     shape_fill_as(card_style(), p, r, radius, cut, fill);
 }

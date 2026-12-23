@@ -1,13 +1,16 @@
 //! The hub: a tile per tool (live stats on built tools, "Coming soon" on planned ones), the EVE
 //! characters every tool shares, and buttons for websites, all on a grid of cells in sections
 //! you arrange: drag to place, drop on another to swap, drag the corner to resize, right-click
-//! for sizes and section options. The layout logic is in hub_grid.rs (plan: claude/hub-grid.md).
+//! to edit or hide. Hidden items wait in a tray at the bottom of the window.
+//! The layout logic is in hub_grid.rs (plan: claude/hub-grid.md).
 
 use super::hub_grid::{self as grid, Band, Columns, DropKind, Grid, Kind, Layout, Placed};
 use serde::{Deserialize, Serialize};
+use tetherworks_core::character::{Training, isk, skill_label, time_left};
 use tetherworks_core::esi;
 use tetherworks_core::gamedata as data;
-use tetherworks_core::icons::{Icons, origin};
+use tetherworks_core::icons::{Icons, gold_silhouette, origin, read_picture};
+use tetherworks_core::settings::Settings;
 use tetherworks_core::shared::Shared;
 use tetherworks_core::theme::*;
 use tetherworks_core::widgets::*;
@@ -45,6 +48,18 @@ const ICON: f32 = 46.0;
 /// The resize grip in an item's bottom-right corner.
 const GRIP: f32 = 18.0;
 
+/// The hidden-items tray, docked to the bottom of the window: a tab, and a drawer when it's open.
+const TRAY_TAB: Vec2 = vec2(176.0, 32.0);
+const TRAY_TAB_RIGHT: f32 = 26.0;
+const TRAY_DRAWER: f32 = 86.0;
+const TRAY_FILL: Color32 = Color32::from_rgb(0x14, 0x13, 0x12);
+const TRAY_SLIDE_SECS: f64 = 0.18;
+const CHIP_H: f32 = 44.0;
+
+/// Setting: the donation line was closed on the hub, for good.
+const DONATE_DISMISSED: &str = "donate_dismissed";
+const DONATE_H: f32 = 34.0;
+
 /// Draws the hub. Returns the index of a tool to open, if one was clicked.
 pub fn show(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>], state: &mut HubState) -> Option<usize> {
     state.icons.poll(ui.ctx());
@@ -54,34 +69,69 @@ pub fn show(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>], state: &mut H
         .show(ui, |ui| {
             sh.rename_notice(ui);
             sh.update_banner(ui);
-            donate_note(ui);
+            let view_h = ui.available_height();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let top = ui.cursor().top();
+                let spacing = ui.spacing().item_spacing;
+                ui.spacing_mut().item_spacing.y = 0.0;
                 egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 16, bottom: 24 }).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = spacing;
                     header(ui);
                     open = board(ui, sh, tools, state);
                 });
+                // room under everything for the tray, so nothing is stuck behind it
+                let tray = !state.layout.hidden.is_empty();
+                let donate = donate_shown(&sh.settings);
+                // in a narrow window the tab would cover the end of the donation line
+                let tab = if tray && (!donate || ui.available_width() < 900.0) { TRAY_TAB.y } else { 0.0 };
+                let below = tab + if tray && state.tray_open { TRAY_DRAWER } else { 0.0 };
+                if donate {
+                    // at the bottom of the window, or after everything when the hub scrolls
+                    let used = ui.cursor().top() - top;
+                    ui.add_space((view_h - used - DONATE_H - below - 1.0).max(0.0));
+                    if donate_note(ui) {
+                        sh.settings.set(DONATE_DISMISSED, true);
+                        sh.settings.save();
+                    }
+                }
+                ui.add_space(below);
             });
         });
+    tray(ui.ctx(), sh, tools, state);
     link_dialog(ui.ctx(), sh, state);
+    edit_dialog(ui.ctx(), sh, tools, state);
     open
 }
 
-/// A small line pinned to the bottom of the hub, asking for ISK donations.
-fn donate_note(ui: &mut Ui) {
-    egui::Panel::bottom("hub_donate").resizable(false).show_separator_line(false).frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 10))).show(ui, |ui| {
-        ui.vertical_centered(|ui| {
-            ui.horizontal(|ui| {
-                let f = font(11.5);
-                let parts = [("If you find Tetherworks helpful, consider donating ISK to ", MUTED), ("Unanimus", GOLD_PALE), (" in game. o7", MUTED)];
-                let w: f32 = parts.iter().map(|(t, c)| ui.painter().layout_no_wrap(t.to_string(), f.clone(), *c).size().x).sum();
-                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                ui.spacing_mut().item_spacing.x = 0.0;
-                for (t, c) in parts {
-                    ui.label(egui::RichText::new(t).font(f.clone()).color(c));
-                }
-            });
-        });
-    });
+/// Whether the hub still shows the donation line (Help › About always does).
+fn donate_shown(settings: &Settings) -> bool {
+    !settings.get::<bool>(DONATE_DISMISSED).unwrap_or(false)
+}
+
+/// The line asking for ISK donations, wrapped to `wrap` points.
+pub fn donate_text(wrap: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap;
+    for (t, c) in [("If you find Tetherworks helpful, consider donating ISK to ", MUTED), ("Unanimus", GOLD_PALE), (" in game. o7", MUTED)] {
+        job.append(t, 0.0, egui::TextFormat::simple(font(11.5), c));
+    }
+    job
+}
+
+/// The donation line at the end of the hub, with a × while it's hovered. Returns true when the ×
+/// is clicked.
+fn donate_note(ui: &mut Ui) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), DONATE_H), Sense::hover());
+    let g = ui.painter().layout_job(donate_text(f32::INFINITY));
+    let text = Rect::from_center_size(rect.center(), g.size());
+    ui.painter().galley(text.min, g, MUTED);
+    let x = Rect::from_center_size(pos2(text.right() + 16.0, rect.center().y), Vec2::splat(20.0));
+    if !ui.rect_contains_pointer(text.union(x).expand(6.0)) {
+        return false;
+    }
+    let r = ui.interact(x, ui.scope_id().with("hub_donate_close"), Sense::click());
+    ui.painter().text(x.center(), Align2::CENTER_CENTER, "\u{d7}", font_bold(14.0), if r.hovered() { TEXT } else { MUTED });
+    r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Hide this line for good. It stays in Help \u{203a} About.").clicked()
 }
 
 fn header(ui: &mut Ui) {
@@ -96,7 +146,7 @@ fn header(ui: &mut Ui) {
 
 // ------------------------------------------------------------------ the grid
 /// What a grid item shows.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Thing {
     Tool(usize),
     Planned(usize),
@@ -117,15 +167,48 @@ fn things(sh: &Shared, tools: &[Box<dyn Tool>], links: &[Link]) -> Vec<(String, 
     v
 }
 
+/// A grid item's name and kind, for the tray, the Hub menu and its Edit window.
+fn describe(sh: &Shared, tools: &[Box<dyn Tool>], links: &[Link], thing: Thing) -> (String, &'static str) {
+    match thing {
+        Thing::Tool(i) => (tools[i].name().to_string(), if usable(tools[i].as_ref(), sh) { "Tool" } else { "Tool \u{b7} Coming soon" }),
+        Thing::Planned(j) => (PLANNED[j].name.to_string(), "Tool \u{b7} Coming soon"),
+        Thing::Char(a) => (sh.accounts.get(a).map(|a| a.name.clone()).unwrap_or_default(), "Character"),
+        Thing::Link(k) => (links.get(k).map(|l| l.title.clone()).unwrap_or_default(), "Link"),
+        Thing::AddChar => ("Add character".to_string(), "Button"),
+        Thing::AddLink => ("Add link".to_string(), "Button"),
+    }
+}
+
+/// A grid item's icon, avatar or favicon on its own, filling `rect`.
+fn paint_mini(ui: &Ui, p: &egui::Painter, sh: &Shared, tools: &[Box<dyn Tool>], st: &mut HubState, thing: Thing, rect: Rect) {
+    match thing {
+        Thing::Tool(i) => paint_icon(p, rect, tools[i].icon(), if usable(tools[i].as_ref(), sh) { 1.0 } else { 0.6 }),
+        Thing::Planned(j) => paint_icon(p, rect, PLANNED[j].icon, 0.6),
+        Thing::Char(a) => {
+            if let Some(acc) = sh.accounts.get(a) {
+                let portrait = st.portrait(acc.character_id);
+                paint_avatar(p, rect, &acc.name, portrait.as_ref());
+            }
+        }
+        Thing::Link(k) => {
+            let Some(link) = st.links.get(k).cloned() else { return };
+            let icon = st.link_icon(&link);
+            paint_site_icon(ui, p, rect.shrink(1.0), icon.as_ref());
+        }
+        Thing::AddChar | Thing::AddLink => paint_add_icon(p, rect, thing, MUTED),
+    }
+}
+
 /// Something clicked or chosen this frame, carried out once the grid is drawn.
 enum Act {
     OpenTool(usize),
     Login,
     OpenUrl(String),
     AddLink,
-    EditLink(usize),
+    /// Opens an item's Edit window.
+    Edit(String),
+    Hide(String),
     RemoveLink(usize),
-    Resize(usize, String, u16, u16),
     AddSection(usize),
     RemoveSection(usize),
     MoveSection(usize, bool),
@@ -138,8 +221,8 @@ enum Act {
 struct GridDrag {
     id: String,
     kind: Kind,
-    /// Its section.
-    from: usize,
+    /// Its section, or None when it's coming out of the tray.
+    from: Option<usize>,
     /// Pointer minus the item's top-left, when picked up.
     grab: Vec2,
     resize: bool,
@@ -161,10 +244,21 @@ fn board(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>], st: &mut HubStat
     let things = things(sh, tools, &st.links);
     let ids: Vec<(String, Kind)> = things.iter().map(|(i, k, _)| (i.clone(), *k)).collect();
     let mut dirty = st.layout.sync(&ids);
+    if st.test
+        && st.edit.is_none()
+        && let Ok(id) = std::env::var("BPO_TEST_EDIT")
+    {
+        st.open_edit(id, &things); // screenshots: BPO_TEST_EDIT=<grid id> shows its Edit window
+    }
     let avail = ui.available_width();
     let dragging = st.drag.is_some();
-    let g = st.layout.grid(avail, dragging);
+    // an item coming out of the tray needs columns enough for itself
+    let from_tray = st.drag.as_ref().filter(|d| d.from.is_none()).map_or(1, |d| d.size.0);
+    let g = st.layout.grid_for(avail, dragging, from_tray);
     st.shown_cols = st.layout.grid(avail, false).cols;
+    if let Some(id) = st.place.take() {
+        dirty |= st.layout.place_first_free(&ids, st.shown_cols, &id);
+    }
     let (bands, placed) = st.layout.arrange(&ids, g.cols, dragging);
     dirty |= placed;
     let locked = st.layout.locked;
@@ -206,7 +300,7 @@ fn board(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>], st: &mut HubStat
         for p in &band.placed {
             if let Some(thing) = thing_of(&p.id) {
                 let r = g.rect(rect.min, p.c, p.r, p.w, p.h);
-                item(ui, &cx, st, &bands, g, i, p, r, thing, moving.as_deref() == Some(p.id.as_str()), &mut acts);
+                item(ui, &cx, st, i, p, r, thing, moving.as_deref() == Some(p.id.as_str()), &mut acts);
             }
         }
     }
@@ -225,47 +319,77 @@ fn board(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>], st: &mut HubStat
         let ptr = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
         let down = ui.input(|i| i.pointer.any_down());
         if let Some(ptr) = ptr {
-            if d.resize {
+            if let (true, Some(from)) = (d.resize, d.from) {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
                 let (dw, dh) = g.cells(ptr.x - d.start.x, ptr.y - d.start.y);
                 let want = (d.size.0 as i32 + dw, d.size.1 as i32 + dh);
                 let now = st.layout.items.get(&d.id).map(|s| (s.w, s.h));
-                if let Some((w, h)) = st.layout.nearest_size(&bands, g.cols, d.from, &d.id, d.kind, want)
+                if let Some((w, h)) = st.layout.nearest_size(&bands, g.cols, from, &d.id, d.kind, want)
                     && now != Some((w, h))
                 {
-                    st.layout.resize(&bands, d.from, &d.id, w, h);
+                    st.layout.resize(&bands, from, &d.id, w, h);
                     dirty = true;
                 }
-            } else if let Some(to) = band_under(&boards, ptr) {
+            } else {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-                let top_left = ptr - d.grab;
-                let (c, r) = g.snap(boards[to].min, top_left);
-                if let Some(plan) = st.layout.plan(&bands, g.cols, &d.id, d.from, to, c, r) {
-                    let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("hub_drag")));
+                let (w, h) = st.layout.items.get(&d.id).map(|s| (s.w.min(g.cols), s.h)).unwrap_or(d.size);
+                // from the tray it's held near its top, at the size it will be on the hub
+                let (size, grab) = match d.from {
+                    Some(_) => (d.rect_size, d.grab),
+                    None => {
+                        let size = g.rect(Pos2::ZERO, 0, 0, w, h).size();
+                        (size, vec2(size.x / 2.0, (size.y / 2.0).min(40.0)))
+                    }
+                };
+                let top_left = ptr - grab;
+                // the open drawer covers the hub: letting go over it puts nothing down
+                let view = ui.clip_rect();
+                let view_bottom = if st.tray_open && !st.layout.hidden.is_empty() { ui.ctx().content_rect().bottom() - TRAY_DRAWER } else { view.bottom() };
+                let to = if ptr.y > view_bottom { None } else { band_under(&boards, ptr) };
+                // out of the tray, it has to be over a section, or near one
+                let to = to.filter(|&t| d.from.is_some() || boards[t].expand2(vec2(f32::INFINITY, 60.0)).contains(ptr));
+                let plan = to.and_then(|to| {
+                    let (c, r) = g.snap(boards[to].min, top_left);
+                    match d.from {
+                        Some(from) => st.layout.plan(&bands, g.cols, &d.id, from, to, c, r),
+                        None => st.layout.plan_from_tray(&bands, g.cols, &d.id, to, c, r),
+                    }
+                });
+                if let Some(plan) = plan {
                     let color = match plan.kind {
                         DropKind::Move => GOLD,
                         DropKind::Swap(_) => GOLD_PALE,
                         DropKind::Blocked => MISSING_WARN,
                     };
-                    let land = g.rect(boards[to].min, plan.c, plan.r, plan.w, plan.h).expand(4.0);
+                    let land = g.rect(boards[plan.to].min, plan.c, plan.r, plan.w, plan.h).expand(4.0);
                     shape_stroke(ui.painter(), land, 10.0, CUT, Stroke::new(2.0, color));
-                    if let DropKind::Swap(other) = &plan.kind
-                        && let (Some(q), Some(o)) = (bands[d.from].get(&d.id), bands[to].get(other))
+                    if let (DropKind::Swap(other), Some(from)) = (&plan.kind, d.from)
+                        && let (Some(q), Some(o)) = (bands[from].get(&d.id), bands[plan.to].get(other))
                     {
                         // where the other item goes: the dragged one's old place
-                        let back = g.rect(boards[d.from].min, q.c, q.r, o.w, o.h).expand(4.0);
+                        let back = g.rect(boards[from].min, q.c, q.r, o.w, o.h).expand(4.0);
                         shape_stroke(ui.painter(), back, 10.0, CUT, Stroke::new(1.5, pale_gold_a(150)));
                     }
-                    // the item itself, under the pointer
-                    if let Some(thing) = thing_of(&d.id) {
-                        let r = Rect::from_min_size(top_left, d.rect_size);
-                        fg.rect_filled(r.translate(vec2(0.0, 10.0)).expand(2.0), 12.0, Color32::from_black_alpha(90));
-                        let (w, h) = st.layout.items.get(&d.id).map(|s| (s.w.min(g.cols), s.h)).unwrap_or(d.size);
-                        paint_thing(ui, &fg, &cx, st, thing, r, w, h, true, ui.scope_id().with(("hub_ghost", &d.id)));
+                    if !down {
+                        dirty |= match d.from {
+                            Some(from) => st.layout.apply(&bands, &d.id, from, &plan),
+                            None => st.layout.place(&d.id, &plan),
+                        };
                     }
-                    if !down && st.layout.apply(&bands, &d.id, d.from, &plan) {
-                        dirty = true;
-                    }
+                }
+                // the item itself, under the pointer
+                if let Some(thing) = thing_of(&d.id) {
+                    let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("hub_drag")));
+                    let r = Rect::from_min_size(top_left, size);
+                    fg.rect_filled(r.translate(vec2(0.0, 10.0)).expand(2.0), 12.0, Color32::from_black_alpha(90));
+                    paint_thing(ui, &fg, &cx, st, thing, r, w, h, true, ui.scope_id().with(("hub_ghost", &d.id)));
+                }
+                // near the top or bottom edge, the hub scrolls
+                let edge = auto_scroll(ptr.y, view.top(), view_bottom);
+                if edge != 0.0 {
+                    let dt = ui.input(|i| i.stable_dt).min(0.05);
+                    ui.scroll_with_delta_animation(vec2(0.0, edge * dt), egui::style::ScrollAnimation::none());
+                    ui.ctx().request_repaint();
                 }
             }
         }
@@ -280,21 +404,14 @@ fn board(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>], st: &mut HubStat
             Act::OpenTool(i) => open = Some(i),
             Act::Login => sh.start_login(),
             Act::OpenUrl(url) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
-            Act::AddLink => st.dialog = Some(LinkDialog { editing: None, title: String::new(), url: String::new(), gold: true, focus: true }),
-            Act::EditLink(k) => {
-                if let Some(l) = st.links.get(k) {
-                    st.dialog = Some(LinkDialog { editing: Some(k), title: l.title.clone(), url: l.url.clone(), gold: l.gold, focus: true });
-                }
+            Act::AddLink => st.dialog = Some(LinkFields::new(None)),
+            Act::Edit(id) => st.open_edit(id, &things),
+            Act::Hide(id) => {
+                st.layout.hide(&id);
+                dirty = true;
             }
             Act::RemoveLink(k) => {
-                if k < st.links.len() {
-                    st.links.remove(k);
-                    st.save_links(sh);
-                }
-            }
-            Act::Resize(b, id, w, h) => {
-                st.layout.resize(&bands, b, &id, w, h);
-                dirty = true;
+                st.remove_link(sh, k);
             }
             Act::AddSection(i) => {
                 st.layout.add_section(i);
@@ -327,6 +444,20 @@ fn band_under(boards: &[Rect], p: Pos2) -> Option<usize> {
     boards.iter().enumerate().min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).map(|(i, _)| i)
 }
 
+/// How fast the hub scrolls while something is dragged at height `y` of a view from `top` to
+/// `bottom`, in points a second: positive shows what's above.
+fn auto_scroll(y: f32, top: f32, bottom: f32) -> f32 {
+    const EDGE: f32 = 48.0;
+    const SPEED: f32 = 900.0;
+    if y < top + EDGE {
+        SPEED * ((top + EDGE - y) / EDGE).min(1.0)
+    } else if y > bottom - EDGE && y <= bottom {
+        -SPEED * ((y - bottom + EDGE) / EDGE).min(1.0)
+    } else {
+        0.0
+    }
+}
+
 /// A section's name over its band, with a ⋯ for its options (also on right-click).
 #[allow(clippy::too_many_arguments)]
 fn section_header(ui: &mut Ui, layout: &mut Layout, i: usize, band: &Band, chars: &[CharState], ox: f32, cols: u16, acts: &mut Vec<Act>) {
@@ -357,7 +488,10 @@ fn section_header(ui: &mut Ui, layout: &mut Layout, i: usize, band: &Band, chars
         if d.hovered() {
             shape_stroke(ui.painter(), dots, 4.0, 4.0, Stroke::new(1.0, BORDER));
         }
-        ui.painter().text(dots.center(), Align2::CENTER_CENTER, "\u{22ef}", font_bold(13.0), c);
+        // drawn, as the font has no "⋯"
+        for dx in [-5.0, 0.0, 5.0] {
+            ui.painter().circle_filled(dots.center() + vec2(dx, 0.0), 1.5, c);
+        }
     }
     let d = d.on_hover_text("Section options").on_hover_cursor(CursorIcon::PointingHand);
     // it has a name box and steppers, so clicks inside mustn't close it (its commands close it)
@@ -470,9 +604,9 @@ pub fn columns_hint(columns: Columns) -> &'static str {
     }
 }
 
-/// One grid item: drawn, clicked, dragged, resized by its corner, right-clicked for its size.
+/// One grid item: drawn, clicked, dragged, resized by its corner, right-clicked to edit or hide.
 #[allow(clippy::too_many_arguments)]
-fn item(ui: &mut Ui, cx: &Ctx, st: &mut HubState, bands: &[Band], g: Grid, b: usize, p: &Placed, rect: Rect, thing: Thing, moving: bool, acts: &mut Vec<Act>) {
+fn item(ui: &mut Ui, cx: &Ctx, st: &mut HubState, b: usize, p: &Placed, rect: Rect, thing: Thing, moving: bool, acts: &mut Vec<Act>) {
     let locked = st.layout.locked;
     let id = ui.scope_id().with(("hub_item", &p.id));
     let resp = ui.interact(rect, id, if locked { Sense::click() } else { Sense::click_and_drag() });
@@ -506,13 +640,13 @@ fn item(ui: &mut Ui, cx: &Ctx, st: &mut HubState, bands: &[Band], g: Grid, b: us
             && let Some(ptr) = h.interact_pointer_pos()
         {
             let size = st.layout.items.get(&p.id).map(|s| (s.w, s.h)).unwrap_or((p.w, p.h));
-            st.drag = Some(GridDrag { id: p.id.clone(), kind: p.kind, from: b, grab: ptr - rect.min, resize: true, start: ptr, size, rect_size: rect.size() });
+            st.drag = Some(GridDrag { id: p.id.clone(), kind: p.kind, from: Some(b), grab: ptr - rect.min, resize: true, start: ptr, size, rect_size: rect.size() });
         }
         if resp.drag_started()
             && st.drag.is_none()
             && let Some(ptr) = resp.interact_pointer_pos()
         {
-            st.drag = Some(GridDrag { id: p.id.clone(), kind: p.kind, from: b, grab: ptr - rect.min, resize: false, start: ptr, size: (p.w, p.h), rect_size: rect.size() });
+            st.drag = Some(GridDrag { id: p.id.clone(), kind: p.kind, from: Some(b), grab: ptr - rect.min, resize: false, start: ptr, size: (p.w, p.h), rect_size: rect.size() });
         }
     }
     if resp.clicked() {
@@ -525,41 +659,25 @@ fn item(ui: &mut Ui, cx: &Ctx, st: &mut HubState, bands: &[Band], g: Grid, b: us
             _ => {}
         }
     }
-    // right-click: its size (and a link's Edit / Remove)
-    let is_link = matches!(thing, Thing::Link(_));
-    if !locked || is_link {
-        resp.context_menu(|ui| {
-            if !locked {
-                ui.label(egui::RichText::new("Size").font(font(12.0)).color(MUTED));
-                ui.horizontal(|ui| {
-                    let now = st.layout.items.get(&p.id).map(|s| (s.w, s.h));
-                    for &(w, h) in p.kind.sizes() {
-                        let on = now == Some((w, h));
-                        let can = on || st.layout.can_resize(bands, g.cols, b, &p.id, p.kind, w, h);
-                        let r = ui.add_enabled(can, egui::Button::new(format!("{w}\u{d7}{h}")).selected(on));
-                        let r = if can { r } else { r.on_disabled_hover_text("Something is in the way") };
-                        if r.clicked() {
-                            acts.push(Act::Resize(b, p.id.clone(), w, h));
-                            ui.close();
-                        }
-                    }
-                });
+    // right-click: Edit… and Hide for everything (locked too), and Remove for links
+    resp.context_menu(|ui| {
+        ui.set_min_width(130.0);
+        if ui.button("Edit\u{2026}").clicked() {
+            acts.push(Act::Edit(p.id.clone()));
+            ui.close();
+        }
+        if ui.button("Hide").on_hover_text("Take it off the hub, into Hidden items at the bottom").clicked() {
+            acts.push(Act::Hide(p.id.clone()));
+            ui.close();
+        }
+        if let Thing::Link(k) = thing {
+            ui.separator();
+            if ui.button(egui::RichText::new("Remove").color(MISSING_WARN)).clicked() {
+                acts.push(Act::RemoveLink(k));
+                ui.close();
             }
-            if let Thing::Link(k) = thing {
-                if !locked {
-                    ui.separator();
-                }
-                if ui.button("Edit\u{2026}").clicked() {
-                    acts.push(Act::EditLink(k));
-                    ui.close();
-                }
-                if ui.button(egui::RichText::new("Remove").color(MISSING_WARN)).clicked() {
-                    acts.push(Act::RemoveLink(k));
-                    ui.close();
-                }
-            }
-        });
-    }
+        }
+    });
     if !idle {
         return;
     }
@@ -575,7 +693,8 @@ fn item(ui: &mut Ui, cx: &Ctx, st: &mut HubState, bands: &[Band], g: Grid, b: us
         }
         Thing::Char(a) => {
             if let Some(acc) = cx.sh.accounts.get(a) {
-                resp.on_hover_ui(|ui| char_tooltip(ui, acc, char_state(acc), &cx.synced));
+                let assets = cx.sh.characters.get(&acc.character_id).and_then(|i| i.assets);
+                resp.on_hover_ui(|ui| char_tooltip(ui, &CharView::new(acc, cx.sh, &cx.synced, None), assets));
             }
         }
         Thing::Link(k) => {
@@ -625,25 +744,20 @@ fn paint_thing(ui: &Ui, p: &egui::Painter, cx: &Ctx, st: &mut HubState, thing: T
         }
         Thing::Char(a) => {
             if let Some(acc) = cx.sh.accounts.get(a) {
-                let state = char_state(acc);
-                let status = match state {
-                    CharState::Lapsed => "Log in again",
-                    CharState::Outdated => "Outdated scope",
-                    CharState::Ok => &cx.synced,
-                };
-                char_tile(ui, p, rect, w, h, acc, state, status, hovered, id, st.test);
+                let portrait = st.portrait(acc.character_id);
+                char_tile(ui, p, rect, w, h, &CharView::new(acc, cx.sh, &cx.synced, portrait), hovered, id, st.test);
             }
         }
         Thing::Link(k) => {
             let link = st.links[k].clone();
-            let icon = if st.test { None } else { st.icons.site(&link.url, link.gold).cloned() };
+            let icon = st.link_icon(&link);
             link_tile(ui, p, rect, w, &link, icon.as_ref(), hovered, id, st.test);
         }
         Thing::AddChar => {
-            let label = if cx.sh.accounts.is_empty() { "+ Log in with EVE" } else { "+ Add character" };
-            add_tile(p, rect, w, label, hovered);
+            let label = if cx.sh.accounts.is_empty() { "Log in with EVE" } else { "Add character" };
+            add_tile(p, rect, w, thing, label, hovered);
         }
-        Thing::AddLink => add_tile(p, rect, w, "+ Add link", hovered),
+        Thing::AddLink => add_tile(p, rect, w, thing, "Add link", hovered),
     }
 }
 
@@ -1056,8 +1170,67 @@ fn synced_text(sh: &Shared) -> String {
     }
 }
 
+/// What a character tile shows: who they are, how they synced, and their training and worth.
+struct CharView<'a> {
+    acc: &'a esi::Account,
+    state: CharState,
+    status: &'a str,
+    portrait: Option<TextureHandle>,
+    /// The skill in training: its name, how far along, and the time left. None if nothing is.
+    skill: Option<(String, f32, String)>,
+    /// Their queue has synced (so no `skill` means nothing is training).
+    queue_known: bool,
+    worth: Option<f64>,
+    wallet: Option<f64>,
+    sp: Option<u64>,
+}
+
+impl<'a> CharView<'a> {
+    fn new(acc: &'a esi::Account, sh: &Shared, synced: &'a str, portrait: Option<TextureHandle>) -> Self {
+        let state = char_state(acc);
+        let status = match state {
+            CharState::Lapsed => "Log in again",
+            CharState::Outdated => "Outdated scope",
+            CharState::Ok => synced,
+        };
+        let info = sh.characters.get(&acc.character_id);
+        let training = info.and_then(|i| i.training(esi::now_unix()));
+        let skill = match training {
+            Some(Training::Skill { skill_id, level, done, left }) => Some((skill_label(&sh.skill_types, skill_id, level), done, time_left(left))),
+            _ => None,
+        };
+        Self {
+            acc,
+            state,
+            status,
+            portrait,
+            skill,
+            queue_known: training.is_some(),
+            worth: info.and_then(|i| i.net_worth()),
+            wallet: info.and_then(|i| i.wallet),
+            sp: sh.skills.get(&acc.character_id).map(|s| s.total_sp).filter(|n| *n > 0),
+        }
+    }
+
+    /// The line under the name when there's no skill to show.
+    fn line(&self) -> (&str, Color32) {
+        match self.state {
+            CharState::Lapsed => (self.status, MISSING_WARN),
+            _ if self.queue_known => ("Not training", MISSING_WARN),
+            CharState::Outdated => (self.status, GOLD_PALE),
+            CharState::Ok => (self.status, MUTED),
+        }
+    }
+}
+
+/// A figure or a dash if it hasn't synced.
+fn or_dash(n: Option<f64>) -> String {
+    n.map_or("\u{2013}".to_string(), isk)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn char_tile(ui: &Ui, p: &egui::Painter, rect: Rect, w: u16, h: u16, a: &esi::Account, state: CharState, status: &str, hovered: bool, id: egui::Id, test: bool) {
+fn char_tile(ui: &Ui, p: &egui::Painter, rect: Rect, w: u16, h: u16, v: &CharView, hovered: bool, id: egui::Id, test: bool) {
+    let state = v.state;
     let flagged = state != CharState::Ok;
     let border = match state {
         _ if flagged && hovered => GOLD_PALE,
@@ -1065,18 +1238,16 @@ fn char_tile(ui: &Ui, p: &egui::Painter, rect: Rect, w: u16, h: u16, a: &esi::Ac
         _ => SLOT_BORDER,
     };
     shape(p, rect, 8.0, CUT_SMALL, SLOT, Stroke::new(1.2, border));
-    let size = if w == 1 { (rect.height() - 34.0).clamp(28.0, 52.0) } else if h >= 2 { 56.0 } else { 40.0 };
+    let size = if w == 1 { 60.0 } else if h >= 2 { 80.0 } else { 72.0 };
     let centre = if w == 1 {
-        rect.center()
+        pos2(rect.center().x, rect.top() + 12.0 + size / 2.0)
     } else if h >= 2 {
         pos2(rect.left() + 16.0 + size / 2.0, rect.top() + 16.0 + size / 2.0)
     } else {
         pos2(rect.left() + 16.0 + size / 2.0, rect.center().y)
     };
     let av = Rect::from_center_size(centre, Vec2::splat(size));
-    let initials: String = a.name.split_whitespace().take(2).filter_map(|w| w.chars().next()).collect();
-    shape_fill(p, av, size / 2.0, size * 0.18, SLOT_LIT);
-    p.text(av.center(), Align2::CENTER_CENTER, initials.to_uppercase(), font_bold(size * 0.36), GOLD_PALE);
+    paint_avatar(p, av, &v.acc.name, v.portrait.as_ref());
     if flagged {
         // "!" badge on the avatar's corner; a lapsed login pulses gently (Animations on).
         let c = pos2(av.right() - size * 0.06, av.top() + size * 0.06);
@@ -1093,65 +1264,144 @@ fn char_tile(ui: &Ui, p: &egui::Painter, rect: Rect, w: u16, h: u16, a: &esi::Ac
         p.circle_filled(c, 7.0 * k, color);
         p.text(c, Align2::CENTER_CENTER, "!", font_bold(10.0 * k), GROUND);
     }
+    if v.skill.is_some() && !test {
+        // the time left ticks down
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+    }
     if w == 1 {
+        // the name under the portrait: centred, or sliding on hover if it's too long
+        let area = Rect::from_min_max(pos2(rect.left() + 8.0, av.bottom() + 6.0), pos2(rect.right() - 8.0, rect.bottom() - 10.0));
+        let g = p.layout_no_wrap(v.acc.name.clone(), font_bold(12.0), TEXT);
+        if g.size().x <= area.width() {
+            p.galley(area.center() - g.size() / 2.0, g, TEXT);
+        } else {
+            marquee(ui, p, area, &v.acc.name, font_bold(12.0), TEXT, SLOT, hovered, id, test);
+        }
         return;
     }
-    let tx = av.right() + 12.0;
-    let name_area = Rect::from_min_max(pos2(tx, av.center().y - 18.0), pos2(rect.right() - 14.0, av.center().y - 1.0));
-    marquee(ui, p, name_area, &a.name, font_bold(13.5), TEXT, SLOT, hovered, id, test);
-    let status_color = match state {
-        CharState::Lapsed => MISSING_WARN,
-        CharState::Outdated => GOLD_PALE,
-        CharState::Ok => MUTED,
-    };
-    p.text(pos2(tx, av.center().y + 1.0), Align2::LEFT_TOP, status, font(11.5), status_color);
+    let tx = av.right() + 14.0;
+    let right = rect.right() - 16.0;
     if h >= 2 {
-        // what it syncs, or what's wrong
-        let wrap = rect.width() - 32.0;
-        let mut y = av.bottom() + 14.0;
-        let mut line = |text: &str, color: Color32, bold: bool| {
-            let g = p.layout(text.to_string(), if bold { font_bold(12.0) } else { font(12.0) }, color, wrap);
-            let gh = g.size().y;
-            if y + gh < rect.bottom() - 8.0 {
-                p.galley(pos2(rect.left() + 16.0, y), g, color);
-            }
-            y += gh + 3.0;
+        let name_area = Rect::from_min_max(pos2(tx, av.center().y - 21.0), pos2(right, av.center().y - 1.0));
+        marquee(ui, p, name_area, &v.acc.name, font_bold(16.0), TEXT, SLOT, hovered, id, test);
+        let status_color = match state {
+            CharState::Lapsed => MISSING_WARN,
+            CharState::Outdated => GOLD_PALE,
+            CharState::Ok => MUTED,
         };
-        match state {
-            CharState::Ok => {
-                line("Syncs blueprints, jobs, skills, PI and implants.", MUTED, false);
-                line("Shared by all tools.", MUTED, false);
-            }
-            CharState::Lapsed => {
+        p.text(pos2(tx, av.center().y + 3.0), Align2::LEFT_TOP, v.status, font(12.0), status_color);
+        let left = rect.left() + 16.0;
+        if flagged {
+            // what's wrong, in place of the figures
+            let mut y = av.bottom() + 12.0;
+            let mut line = |text: &str, color: Color32, bold: bool| {
+                let g = p.layout(text.to_string(), if bold { font_bold(12.0) } else { font(12.0) }, color, right - left);
+                let gh = g.size().y;
+                if y + gh < rect.bottom() - 8.0 {
+                    p.galley(pos2(left, y), g, color);
+                }
+                y += gh + 2.0;
+            };
+            if state == CharState::Lapsed {
                 line("Nothing syncs for this character until it logs in again.", MISSING_WARN, false);
-                line("Click to log in again.", MUTED, false);
-            }
-            CharState::Outdated => {
-                for scope in &a.missing_scopes {
-                    let (perm, tool) = esi::scope_use(scope);
-                    line(perm, GOLD_PALE, true);
-                    line(tool, MUTED, false);
+            } else {
+                line("Needs permission to:", MUTED, false);
+                for scope in &v.acc.missing_scopes {
+                    line(esi::scope_use(scope).0, GOLD_PALE, true);
                 }
             }
+            line("Click to log in again.", MUTED, false);
+            return;
         }
+        let rule = rect.bottom() - 70.0;
+        training_lines(p, left, right, (av.bottom() + rule) / 2.0, v);
+        p.hline(left..=right, rule, Stroke::new(1.0, BORDER));
+        let half = (right - left + 14.0) / 2.0;
+        money(p, pos2(left, rule + 10.0), "Net worth (est.)", or_dash(v.worth), GOLD_PALE);
+        money(p, pos2(left + half, rule + 10.0), "Total SP", or_dash(v.sp.map(|n| n as f64)), TEXT);
+        return;
     }
+    // one row: name and training, and money beside them when it's three wide
+    let mut text_right = right;
+    if w >= 3 {
+        let mx = rect.right() - 18.0 - 112.0;
+        text_right = mx - 30.0;
+        p.vline(mx - 15.0, (rect.center().y - 31.0)..=(rect.center().y + 31.0), Stroke::new(1.0, BORDER));
+        let y = rect.center().y - 29.0;
+        money(p, pos2(mx, y), "Net worth (est.)", or_dash(v.worth), GOLD_PALE);
+        p.text(pos2(mx, y + 43.0), Align2::LEFT_TOP, format!("Wallet {}", or_dash(v.wallet)), font(12.0), MUTED);
+    }
+    let name_area = Rect::from_min_max(pos2(tx, av.center().y - 28.0), pos2(text_right, av.center().y - 9.0));
+    marquee(ui, p, name_area, &v.acc.name, font_bold(14.0), TEXT, SLOT, hovered, id, test);
+    training_lines(p, tx, text_right, av.center().y + 11.0, v);
 }
 
-/// The chip's hover: the full name, then how it syncs, or what's wrong and what it affects.
-fn char_tooltip(ui: &mut Ui, a: &esi::Account, state: CharState, synced: &str) {
+/// The skill in training with its time left, over a progress bar, centred on `y`. Or what's
+/// there instead: nothing training, or how they synced.
+fn training_lines(p: &egui::Painter, left: f32, right: f32, y: f32, v: &CharView) {
+    let Some((name, done, time)) = v.skill.as_ref().filter(|_| v.state != CharState::Lapsed) else {
+        let (text, color) = v.line();
+        p.text(pos2(left, y - 6.0), Align2::LEFT_CENTER, text, font(12.0), color);
+        return;
+    };
+    let t = p.text(pos2(right, y - 6.0), Align2::RIGHT_CENTER, time, font(12.0), MUTED);
+    // a long name is shortened before its level: "Advanced Indus\u{2026} IV"
+    let (skill, level) = name.rsplit_once(' ').unwrap_or((name, ""));
+    let level = format!(" {level}");
+    let level_w = p.layout_no_wrap(level.clone(), font(12.0), TEXT).size().x;
+    let name = elide(p, skill, font(12.0), t.left() - 8.0 - left - level_w) + &level;
+    p.text(pos2(left, y - 6.0), Align2::LEFT_CENTER, name, font(12.0), TEXT);
+    let bar = Rect::from_min_max(pos2(left, y + 6.0), pos2(right, y + 10.0));
+    p.rect_filled(bar, 0.0, BORDER);
+    p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * done, bar.height())), 0.0, GOLD);
+}
+
+/// A small label over a big figure.
+fn money(p: &egui::Painter, at: Pos2, label: &str, figure: String, color: Color32) {
+    p.text(at, Align2::LEFT_TOP, label, font(12.0), MUTED);
+    p.text(at + vec2(0.0, 17.0), Align2::LEFT_TOP, figure, font_bold(20.0), color);
+}
+
+/// A character's portrait, or their initials until it loads.
+fn paint_avatar(p: &egui::Painter, av: Rect, name: &str, portrait: Option<&TextureHandle>) {
+    let size = av.width();
+    if let Some(t) = portrait {
+        shape_image(p, av, size / 2.0, size * 0.18, t.id());
+        // softens the cut edge
+        shape_stroke(p, av, size / 2.0, size * 0.18, Stroke::new(1.0, SLOT_BORDER));
+        return;
+    }
+    let initials: String = name.split_whitespace().take(2).filter_map(|w| w.chars().next()).collect();
+    shape_fill(p, av, size / 2.0, size * 0.18, SLOT_LIT);
+    p.text(av.center(), Align2::CENTER_CENTER, initials.to_uppercase(), font_bold(size * 0.36), GOLD_PALE);
+}
+
+/// The tile's hover: the full name, then training and worth, how it syncs, or what's wrong.
+fn char_tooltip(ui: &mut Ui, v: &CharView, assets: Option<f64>) {
     ui.set_max_width(320.0);
+    let (a, synced) = (v.acc, v.status);
     ui.label(egui::RichText::new(&a.name).font(font_bold(12.5)).color(TEXT));
     let small = |ui: &mut Ui, text: &str, color: Color32| {
         ui.label(egui::RichText::new(text).font(font(12.0)).color(color));
     };
-    match state {
+    if v.state != CharState::Lapsed {
+        match &v.skill {
+            Some((name, done, time)) => small(ui, &format!("Training {name} \u{b7} {:.0}% \u{b7} {time} left", (done * 100.0).floor()), TEXT),
+            None if v.queue_known => small(ui, "Not training: the skill queue is empty or paused", MISSING_WARN),
+            None => {}
+        }
+        if let (Some(worth), Some(wallet), Some(assets)) = (v.worth, v.wallet, assets) {
+            small(ui, &format!("Net worth about {} ISK: wallet {}, assets {}", isk(worth), isk(wallet), isk(assets)), GOLD_PALE);
+            small(ui, "Assets are at EVE's average prices. Blueprints, market orders and contracts aren't counted.", MUTED);
+        }
+        ui.add_space(2.0);
+    }
+    match v.state {
         CharState::Lapsed => {
             small(ui, "Login has lapsed, so nothing syncs for this character.", MISSING_WARN);
             small(ui, "Click to log in again.", MUTED);
         }
         CharState::Outdated => {
-            small(ui, &with_what(synced, "blueprints"), MUTED);
-            ui.add_space(2.0);
             egui::Grid::new(("scopes", a.character_id)).num_columns(2).spacing(vec2(14.0, 2.0)).show(ui, |ui| {
                 for scope in &a.missing_scopes {
                     let (perm, tool) = esi::scope_use(scope);
@@ -1163,13 +1413,8 @@ fn char_tooltip(ui: &mut Ui, a: &esi::Account, state: CharState, synced: &str) {
             ui.add_space(2.0);
             small(ui, "Click to log in again.", MUTED);
         }
-        CharState::Ok => small(ui, &with_what(synced, "blueprints, jobs, skills, PI and implants"), MUTED),
+        CharState::Ok => small(ui, synced, MUTED),
     }
-}
-
-/// "Synced 21:42 · blueprints" after a sync; just "Syncing…" / "Not synced yet" otherwise.
-fn with_what(synced: &str, what: &str) -> String {
-    if synced.starts_with("Synced") { format!("{synced} \u{b7} {what}") } else { synced.to_string() }
 }
 
 // ------------------------------------------------------------------ links
@@ -1184,6 +1429,20 @@ pub struct Link {
     /// Draw the site's icon in Solus Gold (default), else in its own colours.
     #[serde(default = "yes")]
     pub gold: bool,
+    /// When you chose a picture of your own for it (part of its file's name), or 0 for the site's icon.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub image: i64,
+}
+
+impl Link {
+    /// Its own picture's file in the icons folder, without the ".png".
+    fn picture(&self) -> Option<String> {
+        (self.image != 0).then(|| format!("link_{}_{}", self.id, self.image))
+    }
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 fn yes() -> bool {
@@ -1194,23 +1453,60 @@ pub struct HubState {
     links: Vec<Link>,
     /// Website icons (fetched once, cached in the icons folder; the arrow shows until then).
     icons: Icons,
-    dialog: Option<LinkDialog>,
+    /// The Add link window.
+    dialog: Option<LinkFields>,
+    /// The Edit window.
+    edit: Option<EditDialog>,
     /// Where everything sits on the hub.
     layout: Layout,
     /// The item being dragged or resized.
     drag: Option<GridDrag>,
     /// Columns on screen last frame (for the columns box in Preferences).
     shown_cols: u16,
+    /// The hidden-items drawer; always closed when Tetherworks starts.
+    tray_open: bool,
+    /// When it was opened, while it slides up.
+    tray_slide: Option<f64>,
+    /// A hidden item picked in the Hub menu, to put back when the grid is next laid out.
+    place: Option<String>,
     test: bool,
 }
 
-struct LinkDialog {
-    /// Editing this link (None = adding).
-    editing: Option<usize>,
+/// The boxes for a link, in the Add link window and a link's Edit window.
+struct LinkFields {
     title: String,
     url: String,
     gold: bool,
     focus: bool,
+    picture: Picture,
+    /// Why the last file chosen couldn't be used.
+    problem: Option<String>,
+}
+
+/// The picture a link will have once it's saved.
+enum Picture {
+    /// The site's own icon.
+    Site,
+    /// The one it already has (its `Link::image`).
+    Kept(i64),
+    /// One just chosen: the file to save, and how it looks in gold and in its own colours.
+    New { png: Vec<u8>, gold: TextureHandle, colour: TextureHandle },
+}
+
+/// Deletes a link's own picture, if it has one.
+fn delete_picture(sh: &Shared, link: &Link) {
+    if let Some(f) = link.picture() {
+        let _ = std::fs::remove_file(sh.dir.join("icons").join(format!("{f}.png")));
+    }
+}
+
+/// An item's Edit window: nothing changes until Save.
+struct EditDialog {
+    id: String,
+    size: (u16, u16),
+    hide: bool,
+    /// Links only.
+    link: Option<LinkFields>,
 }
 
 /// What the user typed as a link, as a web address: "https://" added if there's no scheme.
@@ -1230,14 +1526,47 @@ impl HubState {
         let saved = sh.settings.get::<Vec<Link>>("hub_links");
         let first_run = saved.is_none();
         // Janice is the example, added on first run only (so removing it sticks)
-        let mut links = saved.unwrap_or_else(|| vec![Link { id: 1, title: "Janice".into(), url: "https://janice.e-351.com".into(), gold: true }]);
+        let mut links = saved.unwrap_or_else(|| vec![Link { id: 1, title: "Janice".into(), url: "https://janice.e-351.com".into(), gold: true, image: 0 }]);
         let given = give_ids(&mut links);
+        let dir = sh.dir.join("icons");
+        for l in &mut links {
+            // its picture was deleted from the icons folder: back to the site's icon
+            if l.picture().is_some_and(|f| !dir.join(format!("{f}.png")).exists()) {
+                l.image = 0;
+            }
+        }
         let layout = sh.settings.get::<Layout>("hub_layout").unwrap_or_default();
-        let state = Self { links, icons: Icons::new(sh.dir.join("icons"), sh.ctx.clone()), dialog: None, layout, drag: None, shown_cols: 1, test: sh.test };
+        let mut state = Self { links, icons: Icons::new(sh.dir.join("icons"), sh.ctx.clone()), dialog: None, edit: None, layout, drag: None, shown_cols: 1, tray_open: false, tray_slide: None, place: None, test: sh.test };
         if (first_run || given) && !sh.test {
             state.save_links(sh);
         }
+        if sh.test {
+            // screenshots: BPO_TEST_TRAY opens the tray (BPO_TEST_EDIT is in `board`)
+            state.tray_open = std::env::var_os("BPO_TEST_TRAY").is_some();
+        }
         state
+    }
+
+    /// A character's portrait, once it has loaded.
+    fn portrait(&mut self, character_id: u64) -> Option<TextureHandle> {
+        if self.test { None } else { self.icons.portrait(character_id).cloned() }
+    }
+
+    /// A link's icon: the picture you chose, or the site's own.
+    fn link_icon(&mut self, link: &Link) -> Option<TextureHandle> {
+        match link.picture() {
+            Some(file) => self.icons.picture(&file, link.gold).cloned(),
+            None if self.test => None,
+            None => self.icons.site(&link.url, link.gold).cloned(),
+        }
+    }
+
+    fn remove_link(&mut self, sh: &mut Shared, k: usize) {
+        if k < self.links.len() {
+            let link = self.links.remove(k);
+            delete_picture(sh, &link);
+            self.save_links(sh);
+        }
     }
 
     fn save_links(&self, sh: &mut Shared) {
@@ -1251,6 +1580,14 @@ impl HubState {
         }
         sh.settings.set("hub_layout", &self.layout);
         sh.settings.save();
+    }
+
+    /// Opens the Edit window for item `id`, filled in as it is now.
+    fn open_edit(&mut self, id: String, things: &[(String, Kind, Thing)]) {
+        let Some(size) = self.layout.items.get(&id).map(|s| (s.w, s.h)) else { return };
+        let link = things.iter().find(|t| t.0 == id).and_then(|t| if let Thing::Link(k) = t.2 { self.links.get(k) } else { None });
+        let link = link.map(|l| LinkFields::new(Some(l)));
+        self.edit = Some(EditDialog { size, hide: self.layout.is_hidden(&id), link, id });
     }
 
     fn next_link_id(&self) -> u64 {
@@ -1280,9 +1617,11 @@ impl HubState {
         self.save_layout(sh);
     }
 
+    /// Everything back where it started, hidden items included.
     pub fn reset_layout(&mut self, sh: &mut Shared) {
         self.layout = Layout::default();
         self.drag = None;
+        self.tray_open = false;
         self.save_layout(sh);
     }
 }
@@ -1309,17 +1648,7 @@ fn link_tile(ui: &Ui, p: &egui::Painter, rect: Rect, w: u16, link: &Link, icon: 
     shape(p, rect, 8.0, CUT_SMALL, bg, Stroke::new(1.2, if hovered { GOLD_PALE } else { SLOT_BORDER }));
     let size = if w == 1 { 30.0 } else { 24.0 };
     let ir = if w == 1 { Rect::from_center_size(rect.center(), Vec2::splat(size)) } else { Rect::from_min_size(pos2(rect.left() + 16.0, rect.center().y - size / 2.0), Vec2::splat(size)) };
-    let mut right = ir.right();
-    match icon {
-        Some(t) => {
-            let r = crisp_rect(ir.center(), size, t.size(), ui.ctx().pixels_per_point());
-            p.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-            right = right.max(r.right());
-        }
-        None => {
-            p.text(ir.center(), Align2::CENTER_CENTER, "\u{2197}", font_bold(size * 0.8), GOLD);
-        }
-    }
+    let right = ir.right().max(paint_site_icon(ui, p, ir, icon));
     if w == 1 {
         return;
     }
@@ -1329,6 +1658,22 @@ fn link_tile(ui: &Ui, p: &egui::Painter, rect: Rect, w: u16, link: &Link, icon: 
     let host = origin(&link.url).and_then(|o| o.split_once("://").map(|(_, h)| h.to_string())).unwrap_or_default();
     let host = elide(p, &host, font(11.5), rect.right() - 14.0 - tx);
     p.text(pos2(tx, rect.center().y + 1.0), Align2::LEFT_TOP, host, font(11.5), MUTED);
+}
+
+/// A website's icon in the square `ir`, or an arrow until there is one. Returns its right edge,
+/// which can be a little past `ir`.
+fn paint_site_icon(ui: &Ui, p: &egui::Painter, ir: Rect, icon: Option<&TextureHandle>) -> f32 {
+    match icon {
+        Some(t) => {
+            let r = crisp_rect(ir.center(), ir.width(), t.size(), ui.ctx().pixels_per_point());
+            p.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+            r.right()
+        }
+        None => {
+            p.text(ir.center(), Align2::CENTER_CENTER, "\u{2197}", font_bold(ir.width() * 0.8), GOLD);
+            ir.right()
+        }
+    }
 }
 
 /// Where to draw an icon `tex` pixels big in a `max` point square at `centre`: shrunk to fit if
@@ -1355,15 +1700,54 @@ fn crisp_rect(centre: Pos2, max: f32, tex: [usize; 2], ppp: f32) -> Rect {
     Rect::from_min_size(min, size)
 }
 
-/// "+ Add character" / "+ Add link": an outline, and just "+" at one cell wide.
-fn add_tile(p: &egui::Painter, rect: Rect, w: u16, label: &str, hovered: bool) {
+/// Add character / Add link: an outline with its icon, and the label under it at one cell wide,
+/// or beside it.
+fn add_tile(p: &egui::Painter, rect: Rect, w: u16, thing: Thing, label: &str, hovered: bool) {
     shape_stroke(p, rect, 8.0, CUT_SMALL, Stroke::new(1.2, if hovered { GOLD_PALE } else { BORDER }));
     let color = if hovered { TEXT } else { MUTED };
+    let g = p.layout_no_wrap(label.to_string(), font_bold(if w == 1 { 12.0 } else { 12.5 }), color);
     if w == 1 {
-        p.text(rect.center(), Align2::CENTER_CENTER, "+", font_bold(24.0), color);
+        // the name lines up with the ones on character tiles
+        let icon = Rect::from_center_size(pos2(rect.center().x, rect.top() + 42.0), Vec2::splat(46.0));
+        paint_add_icon(p, icon, thing, color);
+        p.galley(pos2(rect.center().x, rect.top() + 89.0) - g.size() / 2.0, g, color);
     } else {
-        p.text(rect.center(), Align2::CENTER_CENTER, label, font_bold(12.5), color);
+        let left = rect.center().x - (34.0 + 12.0 + g.size().x) / 2.0;
+        paint_add_icon(p, Rect::from_center_size(pos2(left + 17.0, rect.center().y), Vec2::splat(34.0)), thing, color);
+        p.galley(pos2(left + 46.0, rect.center().y - g.size().y / 2.0), g, color);
     }
+}
+
+/// A person, or two links of a chain, with a small plus at the top right. Designed on a 48-unit
+/// square, like the tools' icons.
+fn paint_add_icon(p: &egui::Painter, r: Rect, thing: Thing, color: Color32) {
+    let k = r.width() / 48.0;
+    let at = |x: f32, y: f32| r.min + vec2(x * k, y * k);
+    let line = Stroke::new((2.4 * k).max(1.4), color);
+    let arc = |c: Pos2, rx: f32, ry: f32, from: f32, to: f32| -> Vec<Pos2> {
+        (0..=24).map(|i| (from + (to - from) * i as f32 / 24.0).to_radians()).map(|a| c + vec2(rx * a.cos(), ry * a.sin()) * k).collect()
+    };
+    if thing == Thing::AddLink {
+        // two open loops and the bar joining them, on a diagonal
+        let turn = |pts: Vec<Pos2>| -> Vec<Pos2> {
+            let (c, h) = (at(20.0, 28.0), std::f32::consts::FRAC_1_SQRT_2);
+            pts.into_iter().map(|q| c + vec2((q.x + q.y) * h, (q.y - q.x) * h)).collect()
+        };
+        for side in [-1.0, 1.0] {
+            let mut pts = vec![pos2(side * 4.0 * k, -7.0 * k)];
+            pts.extend(arc(pos2(side * 11.0 * k, 0.0), side * 7.0, 7.0, -90.0, 90.0));
+            pts.push(pos2(side * 4.0 * k, 7.0 * k));
+            p.line(turn(pts), line);
+        }
+        p.line(turn(vec![pos2(-7.0 * k, 0.0), pos2(7.0 * k, 0.0)]), line);
+    } else {
+        p.line(arc(at(20.0, 17.0), 8.0, 8.0, 0.0, 360.0), line);
+        let mut body = arc(at(20.0, 43.0), 15.0, 13.0, 180.0, 360.0);
+        body.push(body[0]);
+        p.line(body, line);
+    }
+    p.line_segment([at(35.0, 10.0), at(45.0, 10.0)], line);
+    p.line_segment([at(40.0, 5.0), at(40.0, 15.0)], line);
 }
 
 fn add_chip_w(ui: &mut Ui, label: &str, w: f32, h: f32) -> egui::Response {
@@ -1375,62 +1759,443 @@ fn add_chip_w(ui: &mut Ui, label: &str, w: f32, h: f32) -> egui::Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Add / edit a link: Title and Link, with "https://" added if it's left off.
+// ------------------------------------------------------------------ hidden items
+/// The Hub menu in the menu bar: put hidden items back without the tray.
+pub fn menu(ui: &mut Ui, sh: &Shared, tools: &[Box<dyn Tool>], st: &mut HubState) {
+    let hidden = hidden_things(sh, tools, st);
+    let small = |t: &str, c: Color32| egui::RichText::new(t).font(font(12.0)).color(c);
+    if hidden.is_empty() {
+        ui.add_enabled(false, egui::Button::new("Hidden items (0)"));
+        ui.label(small("Nothing is hidden", MUTED));
+        return;
+    }
+    ui.menu_button(format!("Hidden items ({})", hidden.len()), |ui| {
+        ui.set_width(300.0);
+        let locked = st.layout.locked;
+        if locked {
+            ui.label(small("Unlock layout to place", GOLD_PALE));
+        } else {
+            ui.label(small("Click to place in the first free cell", MUTED));
+        }
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0; // no gaps between rows to miss a click in
+            for (id, thing) in hidden {
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), if locked { Sense::hover() } else { Sense::click() });
+                let mut p = ui.painter().clone();
+                if locked {
+                    p.multiply_opacity(0.45);
+                } else if resp.hovered() {
+                    p.rect_filled(rect, frame_radius(5), SLOT_LIT);
+                }
+                let icon = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(24.0));
+                paint_mini(ui, &p, sh, tools, st, thing, icon);
+                let (name, kind) = describe(sh, tools, &st.links, thing);
+                let k = p.layout_no_wrap(kind.to_string(), font(11.0), MUTED);
+                let kx = rect.right() - 10.0 - k.size().x;
+                p.galley(pos2(kx, rect.center().y - k.size().y / 2.0), k, MUTED);
+                let name = elide(&p, &name, font(13.0), kx - 14.0 - icon.right() - 10.0);
+                p.text(pos2(icon.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, name, font(13.0), TEXT);
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    st.place = Some(id);
+                    ui.close();
+                }
+            }
+        });
+    });
+}
+
+/// What's hidden, in hub order.
+fn hidden_things(sh: &Shared, tools: &[Box<dyn Tool>], st: &HubState) -> Vec<(String, Thing)> {
+    things(sh, tools, &st.links).into_iter().filter(|(id, ..)| st.layout.is_hidden(id)).map(|(id, _, t)| (id, t)).collect()
+}
+
+/// The tray of hidden items, docked to the bottom of the window over the hub: a tab, and when
+/// it's open a drawer of chips to drag back onto the grid. Gone when nothing is hidden.
+fn tray(ctx: &egui::Context, sh: &Shared, tools: &[Box<dyn Tool>], st: &mut HubState) {
+    let hidden = hidden_things(sh, tools, st);
+    if hidden.is_empty() {
+        st.tray_open = false;
+        st.tray_slide = None;
+        return;
+    }
+    let screen = ctx.content_rect();
+    // it slides up when it opens, and only then
+    let mut drop = 0.0;
+    if let Some(start) = st.tray_slide {
+        let t = ((ctx.input(|i| i.time) - start) / TRAY_SLIDE_SECS).clamp(0.0, 1.0) as f32;
+        if t < 1.0 && st.tray_open {
+            drop = (1.0 - t).powi(3) * TRAY_DRAWER;
+            ctx.request_repaint();
+        } else {
+            st.tray_slide = None;
+        }
+    }
+    let open = st.tray_open;
+    // on whole pixels, so the tab and drawer meet cleanly
+    let ppp = ctx.pixels_per_point();
+    let top = if open { ((screen.bottom() - TRAY_DRAWER + drop) * ppp).round() / ppp } else { screen.bottom() };
+    let tab = Rect::from_min_size(pos2(screen.right() - TRAY_TAB_RIGHT - TRAY_TAB.x, top - TRAY_TAB.y), TRAY_TAB);
+    let area = |name: &'static str, at: Pos2| {
+        // Middle: over the hub, under menus and dialogs
+        egui::Area::new(egui::Id::unique(name)).order(egui::Order::Middle).fixed_pos(at).constrain(false).fade_in(false).movable(false)
+    };
+
+    if open {
+        let rect = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), top + TRAY_DRAWER));
+        area("hub_tray", rect.min).show(ctx, |ui| {
+            ui.allocate_rect(rect, Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rect, 0.0, TRAY_FILL);
+            let line = Stroke::new(1.0, BORDER);
+            p.hline(rect.left()..=tab.left(), rect.top() + 0.5, line);
+            p.hline(tab.right()..=rect.right(), rect.top() + 0.5, line);
+            let (hint, color) = if st.layout.locked { ("Unlock layout to place", GOLD_PALE) } else { ("Drag onto the hub to place", MUTED) };
+            let hint = p.text(pos2(rect.right() - TRAY_TAB_RIGHT, rect.center().y), Align2::RIGHT_CENTER, hint, font(12.0), color);
+            let chips = Rect::from_min_max(pos2(rect.left() + 26.0, rect.top() + 18.0), pos2(hint.left() - 20.0, rect.bottom() - 6.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(chips), |ui| {
+                ui.style_mut().always_scroll_the_only_direction = true; // the wheel moves it sideways
+                ui.spacing_mut().item_spacing.x = 10.0;
+                egui::ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (id, thing) in &hidden {
+                            chip(ui, sh, tools, st, id, *thing);
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    area("hub_tray_tab", tab.min).show(ctx, |ui| {
+        let resp = ui.allocate_rect(tab, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let p = ui.painter();
+        let cut = 8.0;
+        let (l, r, t, b) = (tab.left() + 0.6, tab.right() - 0.6, tab.top() + 0.6, tab.bottom());
+        // open along the bottom, where it meets the drawer or the window's edge
+        let edge = vec![pos2(l, b), pos2(l, t + cut), pos2(l + cut, t), pos2(r - cut, t), pos2(r, t + cut), pos2(r, b)];
+        p.add(egui::Shape::convex_polygon(edge.clone(), if open { TRAY_FILL } else { CHARCOAL }, Stroke::NONE));
+        p.line(edge, Stroke::new(1.2, pale_gold_a(115)));
+        let color = if resp.hovered() { TEXT } else { MUTED };
+        let label = p.layout_no_wrap("HIDDEN ITEMS".to_string(), font_bold(11.0), color);
+        let count = p.layout_no_wrap(hidden.len().to_string(), font_bold(11.0), GOLD_PALE);
+        let pill_w = (count.size().x + 14.0).max(22.0);
+        let y = tab.center().y;
+        let mut x = tab.center().x - (12.0 + 9.0 + label.size().x + 9.0 + pill_w) / 2.0;
+        let dy = if open { 2.5 } else { -2.5 };
+        p.line(vec![pos2(x + 1.0, y - dy), pos2(x + 6.0, y + dy), pos2(x + 11.0, y - dy)], Stroke::new(2.0, color));
+        x += 21.0;
+        let lw = label.size().x;
+        p.galley(pos2(x, y - label.size().y / 2.0), label, color);
+        x += lw + 9.0;
+        let pill = Rect::from_min_size(pos2(x, y - 9.0), vec2(pill_w, 18.0));
+        p.rect(pill, 9.0, SLOT_LIT, Stroke::new(1.0, SLOT_BORDER), egui::StrokeKind::Inside);
+        p.galley(pill.center() - count.size() / 2.0, count, GOLD_PALE);
+        if resp.clicked() {
+            st.tray_open = !open;
+            st.tray_slide = (st.tray_open && animations() && !st.test).then(|| ui.input(|i| i.time));
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
+/// A hidden item in the tray: its icon, name, kind and size, to drag onto the hub.
+fn chip(ui: &mut Ui, sh: &Shared, tools: &[Box<dyn Tool>], st: &mut HubState, id: &str, thing: Thing) {
+    let locked = st.layout.locked;
+    let (name, kind) = describe(sh, tools, &st.links, thing);
+    let kind = kind.split(" \u{b7}").next().unwrap_or(kind);
+    let (w, h) = st.layout.items.get(id).map(|s| (s.w, s.h)).unwrap_or((2, 1));
+    let name = ui.painter().layout_no_wrap(elide(ui.painter(), &name, font_bold(13.0), 220.0), font_bold(13.0), TEXT);
+    let sub = ui.painter().layout_no_wrap(format!("{kind} \u{b7} {w}\u{d7}{h}"), font(11.0), MUTED);
+    let width = 8.0 + 28.0 + 10.0 + name.size().x.max(sub.size().x) + 14.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, CHIP_H), if locked { Sense::hover() } else { Sense::click_and_drag() });
+    let lifted = st.drag.as_ref().is_some_and(|d| d.id == id);
+    let hovered = resp.hovered() && !locked && st.drag.is_none();
+    let mut p = ui.painter().clone();
+    p.multiply_opacity(if lifted { 0.3 } else if locked { 0.55 } else if hovered { 1.0 } else { 0.8 });
+    p.rect_filled(rect, 8.0, SLOT);
+    let mut path = Vec::new();
+    egui::epaint::tessellator::path::rounded_rectangle(&mut path, egui::epaint::RoundedRect::new(rect.shrink(0.5), 8.0));
+    path.push(path[0]);
+    p.extend(egui::Shape::dashed_line(&path, Stroke::new(1.0, if hovered { GOLD_PALE } else { SLOT_BORDER }), 4.0, 3.0));
+    let icon = Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(28.0));
+    paint_mini(ui, &p, sh, tools, st, thing, icon);
+    let x = icon.right() + 10.0;
+    let y = rect.center().y - (name.size().y + sub.size().y) / 2.0;
+    let sub_y = y + name.size().y;
+    p.galley(pos2(x, y), name, TEXT);
+    p.galley(pos2(x, sub_y), sub, MUTED);
+    if locked {
+        resp.on_hover_cursor(CursorIcon::NotAllowed).on_hover_text("Unlock layout to place");
+        return;
+    }
+    if resp.drag_started()
+        && st.drag.is_none()
+        && let Some(start) = resp.interact_pointer_pos()
+    {
+        let kind = match thing {
+            Thing::Tool(_) | Thing::Planned(_) => Kind::Tool,
+            Thing::Char(_) => Kind::Character,
+            Thing::Link(_) => Kind::Link,
+            Thing::AddChar | Thing::AddLink => Kind::Add,
+        };
+        st.drag = Some(GridDrag { id: id.to_string(), kind, from: None, grab: Vec2::ZERO, resize: false, start, size: (w, h), rect_size: rect.size() });
+        ui.ctx().request_repaint();
+    }
+    resp.on_hover_cursor(CursorIcon::Grab);
+}
+
+// ------------------------------------------------------------------ add and edit windows
+impl LinkFields {
+    /// A link's own values, or empty for a new one.
+    fn new(link: Option<&Link>) -> Self {
+        match link {
+            Some(l) => Self { title: l.title.clone(), url: l.url.clone(), gold: l.gold, focus: true, picture: if l.image == 0 { Picture::Site } else { Picture::Kept(l.image) }, problem: None },
+            None => Self { title: String::new(), url: String::new(), gold: true, focus: true, picture: Picture::Site, problem: None },
+        }
+    }
+
+    fn ok(&self) -> bool {
+        !self.title.trim().is_empty() && valid_url(&self.url)
+    }
+
+    /// The link to save, writing its new picture if one was chosen. `old`: the link as it was.
+    fn link(&self, sh: &Shared, id: u64, old: Option<&Link>) -> Link {
+        let mut link = Link { id, title: self.title.trim().to_string(), url: normalise_url(&self.url), gold: self.gold, image: 0 };
+        match &self.picture {
+            Picture::Site => {}
+            Picture::Kept(image) => link.image = *image,
+            Picture::New { png, .. } => {
+                link.image = esi::now_unix();
+                let dir = sh.dir.join("icons");
+                let _ = std::fs::create_dir_all(&dir);
+                let file = link.picture().unwrap_or_default();
+                if std::fs::write(dir.join(format!("{file}.png")), png).is_err() {
+                    link.image = old.map_or(0, |o| o.image); // the disk said no: keep what it had
+                }
+            }
+        }
+        if let Some(old) = old
+            && old.image != link.image
+        {
+            delete_picture(sh, old);
+        }
+        link
+    }
+
+    /// Asks for a picture and reads it.
+    fn choose(&mut self, ctx: &egui::Context) {
+        // BPO_TEST_IMAGE stands in for the file window in automated runs
+        let path = match std::env::var_os("BPO_TEST_IMAGE") {
+            Some(p) => Some(p.into()),
+            None => rfd::FileDialog::new().set_title("Choose an image").add_filter("Images", &["png", "jpg", "jpeg", "ico", "bmp"]).pick_file(),
+        };
+        let Some(path) = path else { return };
+        match read_picture(&path) {
+            Ok((png, img)) => {
+                let filter = if img.size[0].max(img.size[1]) < 48 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+                let gold = ctx.load_texture("link_new_gold", gold_silhouette(img.clone()), filter);
+                let colour = ctx.load_texture("link_new_colour", img, filter);
+                self.picture = Picture::New { png, gold, colour };
+                self.problem = None;
+            }
+            Err(e) => self.problem = Some(e),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Title, Link ("https://" is added if it's left off) and the icon tick. Returns true when
+    /// Enter is pressed in a box and it's good to save. `current`: the icon it has now.
+    fn ui(&mut self, ui: &mut Ui, current: impl FnOnce(&Self) -> Option<TextureHandle>) -> bool {
+        ui.label(egui::RichText::new("Title").color(MUTED).font(font(12.0)));
+        let t = ui.add(egui::TextEdit::singleline(&mut self.title).hint_text("e.g. Janice").desired_width(f32::INFINITY));
+        if self.focus {
+            t.request_focus();
+            self.focus = false;
+        }
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Link").color(MUTED).font(font(12.0)));
+        let u = ui.add(egui::TextEdit::singleline(&mut self.url).hint_text("e.g. https://janice.e-351.com").desired_width(f32::INFINITY));
+        let bad = !self.url.trim().is_empty() && !valid_url(&self.url);
+        ui.label(egui::RichText::new(if bad { "That doesn't look like a web address." } else { " " }).color(MISSING_WARN).font(font(11.5)));
+        ui.label(egui::RichText::new("Icon").color(MUTED).font(font(12.0)));
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+            shape(ui.painter(), r, 6.0, CUT_SMALL, SLOT, Stroke::new(1.0, SLOT_BORDER));
+            let icon = match &self.picture {
+                Picture::New { gold, colour, .. } => Some(if self.gold { gold } else { colour }.clone()),
+                _ => current(self),
+            };
+            paint_site_icon(ui, ui.painter(), r.shrink(7.0), icon.as_ref());
+            if shaped_button(ui, "Choose image\u{2026}", false, 28.0).on_hover_text("Use a picture from your computer: PNG, JPG, ICO or BMP").clicked() {
+                self.choose(ui.ctx());
+            }
+            if !matches!(self.picture, Picture::Site) && shaped_button(ui, "Use the site's icon", false, 28.0).clicked() {
+                self.picture = Picture::Site;
+                self.problem = None;
+            }
+        });
+        if let Some(problem) = &self.problem {
+            ui.label(egui::RichText::new(problem).color(MISSING_WARN).font(font(11.5)));
+        }
+        ui.checkbox(&mut self.gold, "Show the icon in Solus Gold").on_hover_text("Untick to show the icon in its own colours");
+        self.ok() && (t.lost_focus() || u.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))
+    }
+}
+
+/// Add a link.
 fn link_dialog(ctx: &egui::Context, sh: &mut Shared, st: &mut HubState) {
     let next_id = st.next_link_id();
     let Some(d) = &mut st.dialog else { return };
     let mut done: Option<bool> = None; // Some(true) = save
-    let ok = !d.title.trim().is_empty() && valid_url(&d.url);
     let r = egui::Modal::new(egui::Id::unique("hub_link_dialog")).show(ctx, |ui| {
         ui.set_width(420.0);
-        ui.label(egui::RichText::new(if d.editing.is_some() { "Edit link" } else { "Add link" }).font(font_bold(16.0)));
+        ui.label(egui::RichText::new("Add link").font(font_bold(16.0)));
         ui.label(egui::RichText::new("A button on the hub that opens a website in your browser.").color(MUTED).font(font(12.0)));
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Title").color(MUTED).font(font(12.0)));
-        let t = ui.add(egui::TextEdit::singleline(&mut d.title).hint_text("e.g. Janice").desired_width(f32::INFINITY));
-        if d.focus {
-            t.request_focus();
-            d.focus = false;
+        if d.ui(ui, |_| None) {
+            done = Some(true);
         }
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Link").color(MUTED).font(font(12.0)));
-        let u = ui.add(egui::TextEdit::singleline(&mut d.url).hint_text("e.g. https://janice.e-351.com").desired_width(f32::INFINITY));
-        let bad = !d.url.trim().is_empty() && !valid_url(&d.url);
-        ui.label(egui::RichText::new(if bad { "That doesn't look like a web address." } else { " " }).color(MISSING_WARN).font(font(11.5)));
-        ui.checkbox(&mut d.gold, "Show the site's icon in Solus Gold").on_hover_text("Untick to show the icon in the site's own colours");
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let label = if d.editing.is_some() { "Save" } else { "Add" };
-            if ui.add_enabled_ui(ok, |ui| shaped_button(ui, label, true, 28.0)).inner.clicked() {
+            if ui.add_enabled_ui(d.ok(), |ui| shaped_button(ui, "Add", true, 28.0)).inner.clicked() {
                 done = Some(true);
             }
             if shaped_button(ui, "Cancel", false, 28.0).clicked() {
                 done = Some(false);
             }
         });
-        if ok && (t.lost_focus() || u.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            done = Some(true);
-        }
     });
     if r.should_close() && done.is_none() {
         done = Some(false);
     }
-    match done {
-        Some(true) => {
-            let id = match d.editing {
-                Some(i) if i < st.links.len() => st.links[i].id,
-                _ => next_id,
+    if done == Some(true) {
+        let link = d.link(sh, next_id, None);
+        st.links.push(link);
+        st.save_links(sh);
+    }
+    if done.is_some() {
+        st.dialog = None;
+    }
+}
+
+/// What the Edit window's buttons do.
+enum EditDone {
+    Save,
+    Cancel,
+    Remove,
+}
+
+/// Edit any hub item: its size, whether it's on the hub, and for links what they are.
+fn edit_dialog(ctx: &egui::Context, sh: &mut Shared, tools: &[Box<dyn Tool>], st: &mut HubState) {
+    let Some(mut d) = st.edit.take() else { return };
+    let all = things(sh, tools, &st.links);
+    // it may have gone while the window was open (a character removed)
+    let Some(&(_, kind, thing)) = all.iter().find(|t| t.0 == d.id) else { return };
+    let ids: Vec<(String, Kind)> = all.iter().map(|(i, k, _)| (i.clone(), *k)).collect();
+    let cols = st.shown_cols;
+    // where everything is drawn, to know which sizes fit
+    let (bands, _) = st.layout.clone().arrange(&ids, cols, false);
+    let band = bands.iter().position(|b| b.get(&d.id).is_some());
+    let locked = st.layout.locked;
+    let now = st.layout.items.get(&d.id).map(|s| (s.w, s.h));
+    let (name, kind_name) = describe(sh, tools, &st.links, thing);
+    let small = |t: &str, c: Color32| egui::RichText::new(t).font(font(12.0)).color(c);
+    let mut done: Option<EditDone> = None;
+
+    let r = egui::Modal::new(egui::Id::unique("hub_edit_dialog")).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.horizontal(|ui| {
+            let (icon, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+            paint_mini(ui, ui.painter(), sh, tools, st, thing, icon);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let title = if kind == Kind::Add { format!("Edit \u{201c}{name}\u{201d}") } else { format!("Edit {name}") };
+                ui.add(egui::Label::new(egui::RichText::new(title).font(font_bold(16.0))).truncate());
+                ui.label(small(kind_name, MUTED));
+            });
+        });
+        ui.add_space(10.0);
+        if let Some(link) = &mut d.link {
+            let saved = if let Thing::Link(k) = thing { st.links.get(k).cloned() } else { None };
+            let icon = |f: &LinkFields| {
+                // from the saved address, so half-typed ones aren't looked up
+                let image = if let Picture::Kept(i) = f.picture { i } else { 0 };
+                st.link_icon(&Link { gold: f.gold, image, ..saved.clone()? })
             };
-            let link = Link { id, title: d.title.trim().to_string(), url: normalise_url(&d.url), gold: d.gold };
-            match d.editing {
-                Some(i) if i < st.links.len() => st.links[i] = link,
-                _ => st.links.push(link),
+            if link.ui(ui, icon) {
+                done = Some(EditDone::Save);
             }
-            st.dialog = None;
-            st.save_links(sh);
+            ui.add_space(8.0);
         }
-        Some(false) => st.dialog = None,
-        None => {}
+        ui.label(small("Size", MUTED));
+        ui.horizontal(|ui| {
+            for &(w, h) in kind.sizes() {
+                let fits = now == Some((w, h)) || band.is_some_and(|b| st.layout.can_resize(&bands, cols, b, &d.id, kind, w, h));
+                let b = ui.add_enabled(fits && !locked, egui::Button::new(format!("{w}\u{d7}{h}")).selected(d.size == (w, h)));
+                if b.on_disabled_hover_text(if locked { "Unlock layout to resize" } else { "Something is in the way" }).clicked() {
+                    d.size = (w, h);
+                }
+            }
+        });
+        if locked {
+            ui.label(small("Unlock layout to resize.", GOLD_PALE));
+        } else {
+            ui.label(small("Only sizes that fit where it is now. Move it by dragging on the hub.", MUTED));
+        }
+        ui.add_space(8.0);
+        ui.checkbox(&mut d.hide, "Hide from hub");
+        match kind {
+            Kind::Character => _ = ui.label(small("Still syncs while hidden.", MUTED)),
+            Kind::Tool => _ = ui.label(small("Hiding only affects the hub: other tools can still open it.", MUTED)),
+            _ => {}
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if d.link.is_some() && ui.add(egui::Button::new(egui::RichText::new("Remove").color(MISSING_WARN)).min_size(vec2(0.0, 28.0))).clicked() {
+                done = Some(EditDone::Remove);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ok = d.link.as_ref().is_none_or(|l| l.ok());
+                if ui.add_enabled_ui(ok, |ui| shaped_button(ui, "Save", true, 28.0)).inner.clicked() {
+                    done = Some(EditDone::Save);
+                }
+                if shaped_button(ui, "Cancel", false, 28.0).clicked() {
+                    done = Some(EditDone::Cancel);
+                }
+            });
+        });
+    });
+    if r.should_close() && done.is_none() {
+        done = Some(EditDone::Cancel);
+    }
+    match done {
+        None => st.edit = Some(d),
+        Some(EditDone::Cancel) => {}
+        Some(EditDone::Remove) => {
+            if let Thing::Link(k) = thing {
+                st.remove_link(sh, k);
+            }
+        }
+        Some(EditDone::Save) => {
+            if let (Thing::Link(k), Some(fields)) = (thing, &d.link) {
+                st.links[k] = fields.link(sh, st.links[k].id, Some(&st.links[k]));
+                st.save_links(sh);
+            }
+            if let Some(b) = band
+                && !locked
+                && now != Some(d.size)
+                && st.layout.can_resize(&bands, cols, b, &d.id, kind, d.size.0, d.size.1)
+            {
+                st.layout.resize(&bands, b, &d.id, d.size.0, d.size.1);
+            }
+            if d.hide {
+                st.layout.hide(&d.id);
+            }
+            st.save_layout(sh);
+        }
     }
 }
 
@@ -1447,6 +2212,17 @@ mod tests {
         assert!(!valid_url("adam4eve"));
         assert!(!valid_url("not a url.com"));
         assert!(!valid_url("ftp://files.example.com"));
+    }
+
+    #[test]
+    fn links_with_and_without_a_picture() {
+        // saved before pictures: none, and none is written
+        let old: Link = serde_json::from_str(r#"{"id":4,"title":"A","url":"https://a.b"}"#).unwrap();
+        assert_eq!(old.picture(), None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("image"));
+        let own = Link { image: 77, ..old };
+        assert_eq!(own.picture().as_deref(), Some("link_4_77"));
+        assert_eq!(serde_json::from_str::<Link>(&serde_json::to_string(&own).unwrap()).unwrap(), own);
     }
 
     #[test]
@@ -1472,6 +2248,28 @@ mod tests {
         assert!((crisp_rect(pos2(0.0, 0.0), 24.0, [128, 128], 1.0).width() - 24.0).abs() < 0.01);
         // a 32px icon at 100%: already bigger than 30pt
         assert!((crisp_rect(pos2(0.0, 0.0), 30.0, [32, 32], 1.0).width() - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn dismissing_the_donation_line_sticks() {
+        let dir = std::env::temp_dir().join(format!("tetherworks-donate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Settings::load(&dir);
+        assert!(donate_shown(&s), "shown until it's closed");
+        s.set(DONATE_DISMISSED, true);
+        // Reset hub layout only writes the layout
+        s.set("hub_layout", Layout::default());
+        s.save();
+        assert!(!donate_shown(&Settings::load(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dragging_near_an_edge_scrolls() {
+        assert_eq!(auto_scroll(400.0, 0.0, 800.0), 0.0);
+        assert!(auto_scroll(10.0, 0.0, 800.0) > 0.0, "up at the top");
+        assert!(auto_scroll(790.0, 0.0, 800.0) < 0.0, "down at the bottom");
+        assert_eq!(auto_scroll(840.0, 0.0, 800.0), 0.0, "not over the open drawer");
     }
 
     #[test]

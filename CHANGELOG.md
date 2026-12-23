@@ -3,6 +3,19 @@
 What's new in each version of Tetherworks (called Slipway before 0.7.0). The app shows these under Help › What's new, and each GitHub
 release uses its version's section. Newest first; one `## <version>` heading per release.
 
+## 0.9.4
+- Hide anything on the hub: right-click a tool, character, link or "+ Add" button and choose Hide. Hidden items wait in a Hidden items tray at the bottom of the window: open it and drag one back onto any free cells, or place it from the new Hub menu at the top. Hiding only affects the hub: other tools can still open a hidden tool, and hidden characters still sync.
+- Every hub item now has an Edit… window (right-click it) with its size and Hide from hub. Links keep their title, address and icon colour there too.
+- Dragging something to the top or bottom edge of the hub now scrolls it.
+- With the layout locked you can still hide things, but not place or resize them. Reset hub layout also brings back everything that's hidden.
+- Preferences › Always open the hub on start: start on the hub instead of the tool you used last.
+- Add character and Add link have an icon each, so you can tell them apart at 1×1.
+- Links can have a picture of your own: Choose image… in Add link or a link's Edit… window takes a PNG, JPG, ICO or BMP, for sites whose own icon is tiny or missing. It works with the Solus Gold tick, and Use the site's icon switches back.
+- Characters now show their EVE portraits, on the hub and in Planetary Interaction, where each character's colour is a ring around theirs. Even the smallest hub tile has the name under it.
+- Hub character tiles show more: 2×1 has the skill in training with its time left, 3×1 adds net worth and wallet, and 2×2 has training, net worth and total SP. "Not training" shows when a skill queue is empty or paused. Net worth is an estimate, your wallet plus your assets at EVE's average prices; blueprints, market orders and contracts aren't counted. Characters need to log in again once (the hub marks them) so Tetherworks can read their skill queue, wallet and assets.
+- Fixed the section options button on the hub showing as a broken character.
+- The donation line on the hub has a × to hide it for good. It's now in Help › About as well.
+
 ## 0.9.3
 - The hub is now a grid you arrange. Every tool tile, character and link sits on cells and stays where you drop it, so a big screen can show everything at once, laid out your way. Drag anything to move it, and drop it on another item to swap the two. Drag an item's bottom-right corner to resize it, or right-click it to pick a size: tools from 1×1 up to 4×2 and 3×3, characters and links from 1×1 to 3×1 (characters 2×2 too). At 1×1 a tile is just its icon, with its name on hover.
 - Hub sections: Tools, EVE Characters and Links are now sections you can rename, reorder, add and remove, and anything can go in any section. Right-click a section's name (or click its ⋯) to set how many rows it has, or leave it on Auto, which fits what's in it. New characters and links appear beside their "+ Add" button.

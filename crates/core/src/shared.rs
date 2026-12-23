@@ -116,6 +116,8 @@ pub struct Shared {
     pub skills: Arc<HashMap<u64, esi::CharSkills>>,
     /// Every character's active-clone implants from the last sync, by character ID.
     pub implants: Arc<HashMap<u64, Vec<u32>>>,
+    /// Every character's skill queue, wallet and assets from the last sync, by character ID.
+    pub characters: Arc<HashMap<u64, crate::character::CharInfo>>,
     /// K-space systems and their planets, from the game data (PI Locations).
     pub map: Arc<crate::map::Map>,
     /// The PI tool's plans, by product (see [`PiPlansView`]).
@@ -162,6 +164,7 @@ impl Shared {
             jobs: Arc::new(esi::load_jobs(&esi::jobs_path(&dir))),
             skills: Arc::new(esi::load_skills(&esi::skills_path(&dir))),
             implants: Arc::new(esi::load_implants(&esi::implants_path(&dir))),
+            characters: Arc::new(crate::character::load(&crate::character::info_path(&dir))),
             colonies: Arc::new(crate::colonies::load(&crate::colonies::colonies_path(&dir))),
             map: Arc::new(crate::map::Map::load(&dir)),
             pi_plans: Arc::new(PiPlansView::default()),
@@ -215,7 +218,7 @@ impl Shared {
         if self.sync.is_some() || self.accounts.is_empty() {
             return;
         }
-        self.sync = Some(esi::start_sync(self.accounts.to_vec(), crate::colonies::known_names(&self.colonies), self.ctx.clone()));
+        self.sync = Some(esi::start_sync(self.accounts.to_vec(), crate::colonies::known_names(&self.colonies), (*self.characters).clone(), self.dir.clone(), self.ctx.clone()));
         self.sync_manual = manual;
         self.sync_status = "Syncing with EVE…".into();
         self.sync_detail.clear();

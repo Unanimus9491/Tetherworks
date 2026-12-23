@@ -6,7 +6,7 @@
 //! Design rule (agreed with Unan): spacious and good-looking, not info-dense. Cards show only the
 //! item, how many per hour and how many facilities; the sums live one click away.
 
-use eframe::egui::{self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use eframe::egui::{self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Ui, Vec2, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -399,7 +399,8 @@ impl PiTool {
                 };
                 let over = cap.is_some_and(|c| used > c);
                 let on = self.sel == Some(Sel::Character(a.character_id));
-                if chip(ui, &initials(&a.name), CHAR_COLOURS[i % CHAR_COLOURS.len()], &a.name, &sub, over, on, false).clicked() {
+                let portrait = if sh.test { None } else { self.icons.portrait(a.character_id).cloned() };
+                if chip(ui, portrait.as_ref(), CHAR_COLOURS[i % CHAR_COLOURS.len()], &a.name, &sub, over, on).clicked() {
                     pick = Some(Sel::Character(a.character_id));
                 }
             }
@@ -1079,12 +1080,13 @@ impl PiTool {
                 if ft > 0 {
                     sub += &format!(" · {fa} of {ft} facilities active");
                 }
-                group_header(ui, &initials(&a.name), colour, &a.name, &sub);
+                let portrait = if sh.test { None } else { self.icons.portrait(a.character_id).cloned() };
+                group_header(ui, portrait.as_ref(), colour, &a.name, &sub);
                 ui.add_space(12.0);
                 if list.is_empty() {
                     let room = cap.map_or(String::new(), |c| format!(" · room for {c} planets"));
                     ui.horizontal(|ui| {
-                        ui.add_space(44.0);
+                        ui.add_space(52.0);
                         ui.label(RichText::new(format!("No colonies yet{room}")).color(MUTED).font(font(12.0)));
                     });
                     continue;
@@ -1329,12 +1331,12 @@ impl PiTool {
         }
     }
 
-    /// Every plan, across characters, for the Locations highlight (names made unique with initials).
+    /// Every plan, across characters, for the Locations highlight (names made unique with the character's).
     fn all_plans(&self, sh: &Shared) -> Vec<(u64, String)> {
         let mut out: Vec<(u64, String, String)> = Vec::new();
         for a in sh.accounts.iter() {
             for p in self.char_plans(a.character_id) {
-                out.push((p.id, self.plan_name(&sh.pi, p), initials(&a.name)));
+                out.push((p.id, self.plan_name(&sh.pi, p), a.name.clone()));
             }
         }
         let names: Vec<String> = out.iter().map(|(_, n, _)| n.clone()).collect();
@@ -1468,7 +1470,8 @@ impl PiTool {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 for (i, (cid, who, sub, full)) in chips.iter().enumerate() {
                     let on = character == Some(*cid);
-                    if chip(ui, &initials(who), CHAR_COLOURS[i % CHAR_COLOURS.len()], who, sub, *full, on, false).clicked() {
+                    let portrait = if sh.test { None } else { self.icons.portrait(*cid).cloned() };
+                    if chip(ui, portrait.as_ref(), CHAR_COLOURS[i % CHAR_COLOURS.len()], who, sub, *full, on).clicked() {
                         character = Some(*cid);
                     }
                 }
@@ -1642,8 +1645,22 @@ fn initials(name: &str) -> String {
 }
 
 // ----------------------------------------------------------------------------- small painted widgets
+/// A character's portrait in a ring of their colour, or their initials on it until it loads.
+fn character_face(p: &egui::Painter, c: Pos2, r: f32, portrait: Option<&TextureHandle>, colour: Color32, name: &str) {
+    match portrait {
+        Some(t) => {
+            circle_image(p, c, r - 1.0, t.id());
+            p.circle(c, r - 1.0, Color32::TRANSPARENT, Stroke::new(2.0, colour));
+        }
+        None => {
+            p.circle_filled(c, r - 2.0, colour);
+            p.text(c, Align2::CENTER_CENTER, initials(name), font_bold(12.0), Color32::from_rgb(0x1b, 0x14, 0x08));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn chip(ui: &mut Ui, avatar: &str, colour: Color32, name: &str, sub: &str, warn: bool, on: bool, ring: bool) -> egui::Response {
+fn chip(ui: &mut Ui, portrait: Option<&TextureHandle>, colour: Color32, name: &str, sub: &str, warn: bool, on: bool) -> egui::Response {
     let sub_g = ui.painter().layout_no_wrap(sub.to_string(), font(11.5), MUTED);
     let name_g = ui.painter().layout_no_wrap(name.to_string(), font_bold(13.0), TEXT);
     let w = 56.0 + sub_g.size().x.max(name_g.size().x) + 16.0;
@@ -1659,13 +1676,7 @@ fn chip(ui: &mut Ui, avatar: &str, colour: Color32, name: &str, sub: &str, warn:
     };
     shape_stroke(p, r, 6.0, 6.0, stroke);
     let c = pos2(r.left() + 25.0, r.center().y);
-    if ring {
-        p.circle_stroke(c, 15.0, Stroke::new(1.5, colour));
-        p.text(c, Align2::CENTER_CENTER, avatar, font_bold(13.0), colour);
-    } else {
-        p.circle_filled(c, 16.0, colour);
-        p.text(c, Align2::CENTER_CENTER, avatar, font_bold(12.0), Color32::from_rgb(0x1b, 0x14, 0x08));
-    }
+    character_face(p, c, 19.0, portrait, colour, name);
     p.galley(pos2(r.left() + 50.0, r.top() + 8.0), name_g, TEXT);
     p.galley(pos2(r.left() + 50.0, r.top() + 27.0), sub_g, if warn { MISSING_WARN } else { MUTED });
     if resp.hovered() {
@@ -2017,18 +2028,16 @@ fn colony_card(ui: &mut Ui, pi: &PiData, c: &Colony, s: &colonies::Status, size:
 }
 
 /// A character's name over a thin rule, heading their colonies.
-fn group_header(ui: &mut Ui, avatar: &str, colour: Color32, name: &str, sub: &str) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+fn group_header(ui: &mut Ui, portrait: Option<&TextureHandle>, colour: Color32, name: &str, sub: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
     let p = ui.painter();
-    let c = pos2(r.left() + 16.0, r.center().y);
-    p.circle_filled(c, 16.0, colour);
-    p.text(c, Align2::CENTER_CENTER, avatar, font_bold(12.0), Color32::from_rgb(0x1b, 0x14, 0x08));
+    character_face(p, pos2(r.left() + 20.0, r.center().y), 20.0, portrait, colour, name);
     let ng = p.layout_no_wrap(name.to_string(), font_bold(15.0), TEXT);
     let sg = p.layout_no_wrap(sub.to_string(), font(12.0), MUTED);
     let tw = ng.size().x.max(sg.size().x);
-    p.galley(pos2(r.left() + 44.0, r.top()), ng, TEXT);
-    p.galley(pos2(r.left() + 44.0, r.top() + 19.0), sg, MUTED);
-    let x = r.left() + 44.0 + tw + 16.0;
+    p.galley(pos2(r.left() + 52.0, r.top() + 2.0), ng, TEXT);
+    p.galley(pos2(r.left() + 52.0, r.top() + 21.0), sg, MUTED);
+    let x = r.left() + 52.0 + tw + 16.0;
     if x < r.right() {
         p.line_segment([pos2(x, r.center().y), pos2(r.right(), r.center().y)], Stroke::new(1.0, BORDER));
     }

@@ -27,8 +27,13 @@ pub const SCOPE_SKILLS: &str = "esi-skills.read_skills.v1";
 pub const SCOPE_PLANETS: &str = "esi-planets.manage_planets.v1";
 /// The active clone's implants (the Fleet Planner's mining bonuses).
 pub const SCOPE_IMPLANTS: &str = "esi-clones.read_implants.v1";
-pub const SCOPES: &str =
-    "esi-characters.read_blueprints.v1 esi-industry.read_character_jobs.v1 esi-skills.read_skills.v1 esi-planets.manage_planets.v1 esi-clones.read_implants.v1";
+/// The skill in training (hub character tiles).
+pub const SCOPE_QUEUE: &str = "esi-skills.read_skillqueue.v1";
+/// Wallet balance and assets: net worth on the hub's character tiles.
+pub const SCOPE_WALLET: &str = "esi-wallet.read_character_wallet.v1";
+pub const SCOPE_ASSETS: &str = "esi-assets.read_assets.v1";
+pub const SCOPES: &str = "esi-characters.read_blueprints.v1 esi-industry.read_character_jobs.v1 esi-skills.read_skills.v1 esi-planets.manage_planets.v1 \
+    esi-clones.read_implants.v1 esi-skills.read_skillqueue.v1 esi-wallet.read_character_wallet.v1 esi-assets.read_assets.v1";
 const AUTHORIZE_URL: &str = "https://login.eveonline.com/v2/oauth/authorize/";
 const TOKEN_URL: &str = "https://login.eveonline.com/v2/oauth/token";
 pub(crate) const ESI_BASE: &str = "https://esi.evetech.net";
@@ -53,7 +58,7 @@ pub struct Account {
 
 /// Permissions added after the first release: a character whose login predates them still syncs
 /// its blueprints, but needs to log in again for what these unlock.
-pub const NEWER_SCOPES: [&str; 4] = [SCOPE_JOBS, SCOPE_SKILLS, SCOPE_PLANETS, SCOPE_IMPLANTS];
+pub const NEWER_SCOPES: [&str; 7] = [SCOPE_JOBS, SCOPE_SKILLS, SCOPE_PLANETS, SCOPE_IMPLANTS, SCOPE_QUEUE, SCOPE_WALLET, SCOPE_ASSETS];
 
 /// Which of the newer permissions a login didn't grant.
 pub fn missing_scopes(granted: &[String]) -> Vec<String> {
@@ -67,6 +72,9 @@ pub fn scope_use(scope: &str) -> (&'static str, &'static str) {
         SCOPE_SKILLS => ("Read skills", "Planetary Interaction \u{b7} skill check"),
         SCOPE_PLANETS => ("Read colonies", "Planetary Interaction \u{b7} colonies"),
         SCOPE_IMPLANTS => ("Read implants", "Fleet Planner \u{b7} implants"),
+        SCOPE_QUEUE => ("Read skill queue", "Hub \u{b7} skill in training"),
+        SCOPE_WALLET => ("Read wallet", "Hub \u{b7} net worth"),
+        SCOPE_ASSETS => ("Read assets", "Hub \u{b7} net worth"),
         _ => ("Other permission", "Tetherworks"),
     }
 }
@@ -687,6 +695,8 @@ pub struct SyncResult {
     pub colonies: HashMap<u64, Vec<crate::colonies::Colony>>,
     /// Active-clone implants of every character with the implants permission, by character ID.
     pub implants: HashMap<u64, Vec<u32>>,
+    /// Skill queue, wallet and assets, by character ID.
+    pub info: HashMap<u64, crate::character::CharInfo>,
 }
 
 /// One character's skills: the level usable right now for each skill they have (an Alpha clone's
@@ -772,7 +782,9 @@ pub struct Sync {
 }
 
 /// `planet_names`: planet names already known (from saved colonies), so only new ones are looked up.
-pub fn start_sync(accounts: Vec<Account>, mut planet_names: HashMap<u64, String>, ctx: eframe::egui::Context) -> Sync {
+/// `known`: each character's saved skill queue and worth, for what isn't due or can't be fetched.
+/// `dir`: the data folder (EVE's price list is saved there).
+pub fn start_sync(accounts: Vec<Account>, mut planet_names: HashMap<u64, String>, known: HashMap<u64, crate::character::CharInfo>, dir: PathBuf, ctx: eframe::egui::Context) -> Sync {
     let result = Arc::new(Mutex::new(None));
     let r = result.clone();
     std::thread::spawn(move || {
@@ -780,6 +792,7 @@ pub fn start_sync(accounts: Vec<Account>, mut planet_names: HashMap<u64, String>
         // ESI asked us to stop (rate limit or error allowance): one message, no more requests.
         // Characters not reached keep their saved data; nothing is applied unless all synced.
         let mut busy: Option<u64> = net::esi_paused_for();
+        let mut lookups = Vec::new();
         for mut acc in accounts {
             if busy.is_some() {
                 break;
@@ -894,6 +907,12 @@ pub fn start_sync(accounts: Vec<Account>, mut planet_names: HashMap<u64, String>
                                 }
                                 out.jobs.extend(jobs);
                                 out.synced.push(acc.name.clone());
+                                lookups.push(crate::character::Lookup {
+                                    character_id: acc.character_id,
+                                    token: t.access_token.clone(),
+                                    blueprints: bps.iter().map(|b| b.type_id).collect(),
+                                    scopes,
+                                });
                             }
                         }
                         Err(EsiError::Busy(secs)) => busy = Some(secs),
@@ -907,6 +926,16 @@ pub fn start_sync(accounts: Vec<Account>, mut planet_names: HashMap<u64, String>
                 Err(TokenError::Other(e)) => out.errors.push(format!("{}: {e}", acc.name)),
             }
             out.accounts.push(acc);
+        }
+        // the hub's extras come last: nothing that goes wrong with them stops the sync above
+        if busy.is_none() {
+            let found = crate::character::fetch(&lookups, &known, &dir);
+            for (id, scope) in found.refused {
+                if let Some(acc) = out.accounts.iter_mut().find(|a| a.character_id == id) {
+                    add_missing(&mut acc.missing_scopes, scope);
+                }
+            }
+            out.info = found.info;
         }
         if let Some(secs) = busy {
             out.errors.push(net::busy_message(secs));
@@ -1106,7 +1135,7 @@ mod tests {
         let all: Vec<String> = SCOPES.split(' ').map(String::from).collect();
         assert!(missing_scopes(&all).is_empty());
         let old = vec!["esi-characters.read_blueprints.v1".to_string(), SCOPE_JOBS.to_string()];
-        assert_eq!(missing_scopes(&old), vec![SCOPE_SKILLS, SCOPE_PLANETS, SCOPE_IMPLANTS]);
+        assert_eq!(missing_scopes(&old), vec![SCOPE_SKILLS, SCOPE_PLANETS, SCOPE_IMPLANTS, SCOPE_QUEUE, SCOPE_WALLET, SCOPE_ASSETS]);
         assert_eq!(parse_implants("[22553, 27102]").unwrap(), vec![22553, 27102]);
         let mut m = vec![SCOPE_PLANETS.to_string()];
         add_missing(&mut m, SCOPE_JOBS);

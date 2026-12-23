@@ -94,6 +94,10 @@ pub struct Layout {
     pub sections: Vec<Section>,
     #[serde(default)]
     pub items: BTreeMap<String, Spot>,
+    /// Items taken off the hub, waiting in the tray. Their spots stay in `items`, so they keep
+    /// their size and last section.
+    #[serde(default)]
+    pub hidden: Vec<String>,
 }
 
 fn one() -> u32 {
@@ -103,7 +107,7 @@ fn one() -> u32 {
 impl Default for Layout {
     fn default() -> Self {
         let sec = |id: &str, name: &str| Section { id: id.into(), name: name.into(), rows: None };
-        Self { version: 1, locked: false, columns: Columns::Auto, sections: vec![sec("tools", "Tools"), sec("chars", "EVE Characters"), sec("links", "Links")], items: BTreeMap::new() }
+        Self { version: 1, locked: false, columns: Columns::Auto, sections: vec![sec("tools", "Tools"), sec("chars", "EVE Characters"), sec("links", "Links")], items: BTreeMap::new(), hidden: Vec::new() }
     }
 }
 
@@ -269,19 +273,36 @@ impl Occ {
 impl Layout {
     /// The grid for `avail` points of width; `dragging` adds Fit's spare column.
     pub fn grid(&self, avail: f32, dragging: bool) -> Grid {
+        self.grid_for(avail, dragging, 1)
+    }
+
+    /// The same, with Fit at least `need` columns wide (an item coming from the tray).
+    pub fn grid_for(&self, avail: f32, dragging: bool, need: u16) -> Grid {
         match self.columns {
             Columns::Auto => Grid::new(avail),
             Columns::Fixed(n) => Grid::centred(avail, n, false),
-            Columns::Fit => Grid::centred(avail, self.fit_cols().unwrap_or_else(|| Grid::max_cols(avail)), dragging),
+            Columns::Fit => Grid::centred(avail, self.fit_cols().map_or_else(|| Grid::max_cols(avail), |n| n.max(need)), dragging),
         }
     }
 
     /// Columns reaching to the rightmost placed item (at least as wide as the widest item), or
     /// None if nothing has been placed yet.
     fn fit_cols(&self) -> Option<u16> {
-        let right = self.items.values().filter_map(|s| s.c.map(|c| c + s.w)).max()?;
-        let widest = self.items.values().map(|s| s.w).max().unwrap_or(1);
+        let shown = || self.items.iter().filter(|(id, _)| !self.is_hidden(id)).map(|(_, s)| s);
+        let right = shown().filter_map(|s| s.c.map(|c| c + s.w)).max()?;
+        let widest = shown().map(|s| s.w).max().unwrap_or(1);
         Some(right.max(widest))
+    }
+
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden.iter().any(|h| h == id)
+    }
+
+    /// Takes an item off the hub and into the tray.
+    pub fn hide(&mut self, id: &str) {
+        if self.items.contains_key(id) && !self.is_hidden(id) {
+            self.hidden.push(id.to_string());
+        }
     }
 
     fn section_index(&self, id: &str) -> Option<usize> {
@@ -309,13 +330,15 @@ impl Layout {
 
     /// Matches the saved items to what's on the hub now: forgets ones that are gone, mends ones
     /// in a section that no longer exists or at a size they can't take, and adds new ones beside
-    /// their "+ Add" button. `items` is in hub order. Returns true if anything changed.
+    /// their "+ Add" button. `items` is everything there is, hidden or not, in hub order.
+    /// Returns true if anything changed.
     pub fn sync(&mut self, items: &[(String, Kind)]) -> bool {
         let before = self.clone();
         if self.sections.is_empty() {
             self.sections = Layout::default().sections;
         }
         self.items.retain(|id, _| items.iter().any(|(i, _)| i == id));
+        self.hidden.retain(|id| items.iter().any(|(i, _)| i == id));
         let first = self.sections[0].id.clone();
         for (id, kind) in items {
             if let Some(spot) = self.items.get_mut(id) {
@@ -341,14 +364,14 @@ impl Layout {
         *self != before
     }
 
-    /// Lays every section out for `cols` columns (`dragging`: Auto sections get a spare row). Items keep their saved cell where it fits;
-    /// the rest take the first free cell, and ones never placed before are saved there.
+    /// Lays every section out for `cols` columns (`dragging`: Auto sections get a spare row),
+    /// leaving hidden items out. Items keep their saved cell where it fits; the rest take the first free cell, and ones never placed before are saved there.
     /// Returns the bands and whether any spot was saved.
     pub fn arrange(&mut self, items: &[(String, Kind)], cols: u16, dragging: bool) -> (Vec<Band>, bool) {
         let mut changed = false;
         let mut bands = Vec::new();
         for sec in &self.sections {
-            let mine: Vec<&(String, Kind)> = items.iter().filter(|(id, _)| self.items.get(id).is_some_and(|s| s.s == sec.id)).collect();
+            let mine: Vec<&(String, Kind)> = items.iter().filter(|(id, _)| self.items.get(id).is_some_and(|s| s.s == sec.id) && !self.is_hidden(id)).collect();
             let mut occ = Occ { cols, cells: Vec::new() };
             let mut band = Band::default();
             let mut rest = Vec::new();
@@ -441,6 +464,57 @@ impl Layout {
             (s.s, s.c, s.r) = (to_s, Some(plan.c), Some(plan.r));
         }
         true
+    }
+
+    /// What dropping hidden item `id` from the tray with its top-left at cell (c, r) of band `to`
+    /// would do: it lands if the cells are free, and never swaps (there's nowhere to swap to).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_from_tray(&self, bands: &[Band], cols: u16, id: &str, to: usize, c: i32, r: i32) -> Option<DropPlan> {
+        let s = self.items.get(id)?;
+        let band = bands.get(to)?;
+        let rows = self.sections.get(to)?.rows;
+        let w = s.w.min(cols);
+        let c = c.clamp(0, (cols - w) as i32) as u16;
+        let mut r = r.max(0) as u16;
+        if rows.is_none() {
+            r = r.min(band.used);
+        }
+        let kind = if band.free(cols, rows, &[], c, r, w, s.h) { DropKind::Move } else { DropKind::Blocked };
+        Some(DropPlan { to, c, r, w, h: s.h, kind })
+    }
+
+    /// Puts a hidden item back on the hub where `plan` says. Returns false for a blocked drop.
+    pub fn place(&mut self, id: &str, plan: &DropPlan) -> bool {
+        if plan.kind != DropKind::Move {
+            return false;
+        }
+        let to = self.sections[plan.to].id.clone();
+        let Some(s) = self.items.get_mut(id) else { return false };
+        (s.s, s.c, s.r) = (to, Some(plan.c), Some(plan.r));
+        self.hidden.retain(|h| h != id);
+        true
+    }
+
+    /// Puts a hidden item back in the first free cell of the section it was last in, or of the
+    /// first section with room. If every section is full, its own grows to take it.
+    pub fn place_first_free(&mut self, items: &[(String, Kind)], cols: u16, id: &str) -> bool {
+        let Some(spot) = self.items.get(id).cloned().filter(|_| self.is_hidden(id)) else { return false };
+        let (bands, _) = self.clone().arrange(items, cols, false);
+        let own = self.section_index(&spot.s).unwrap_or(0);
+        let w = spot.w.min(cols);
+        let free = |i: usize| {
+            let mut occ = Occ { cols, cells: Vec::new() };
+            for p in &bands[i].placed {
+                occ.mark(p.c, p.r, p.w, p.h);
+            }
+            occ.first_free(w, spot.h)
+        };
+        let to = std::iter::once(own)
+            .chain((0..self.sections.len()).filter(|i| *i != own))
+            .find(|&i| self.sections[i].rows.is_none_or(|n| free(i).1 + spot.h <= n))
+            .unwrap_or(own);
+        let (c, r) = free(to);
+        self.place(id, &DropPlan { to, c, r, w, h: spot.h, kind: DropKind::Move })
     }
 
     /// Whether item `id` in band `b` can become w×h where it's drawn now.
@@ -685,12 +759,93 @@ mod tests {
     }
 
     #[test]
+    fn hidden_items_leave_the_board_but_are_remembered() {
+        let (mut l, _) = laid(15);
+        l.resize(&laid(15).1, 0, "tool:vault", 3, 3);
+        l.hide("tool:vault");
+        l.hide("tool:vault");
+        l.hide("char:2");
+        l.hide("nothing");
+        assert_eq!(l.hidden, ["tool:vault", "char:2"]);
+        assert!(!l.sync(&hub()), "sync keeps hidden items");
+        let (b, _) = l.arrange(&hub(), 15, false);
+        assert!(b[0].get("tool:vault").is_none() && b[1].get("char:2").is_none());
+        assert_eq!((l.items["tool:vault"].w, l.items["tool:vault"].h), (3, 3), "keeps its size");
+        // saved and read back; layouts from before hiding have none
+        let back: Layout = serde_json::from_value(serde_json::to_value(&l).unwrap()).unwrap();
+        assert_eq!(back, l);
+        // a hidden character that's removed is forgotten
+        let gone: Vec<_> = hub().into_iter().filter(|(id, _)| id != "char:2").collect();
+        assert!(l.sync(&gone));
+        assert_eq!(l.hidden, ["tool:vault"]);
+        // Fit ignores hidden items: five tools reach column 10
+        l.columns = Columns::Fit;
+        assert_eq!(l.grid(2504.0, false).cols, 10);
+        // Reset is a fresh layout, so it shows everything
+        assert!(Layout::default().hidden.is_empty());
+        // hiding a whole section's items leaves an empty section
+        for id in ["link:1", "link:2", ADD_LINK] {
+            l.hide(id);
+        }
+        let (b, _) = l.arrange(&gone, 15, false);
+        assert_eq!((b[2].placed.len(), b[2].rows), (0, 1));
+    }
+
+    #[test]
+    fn the_tray_drops_onto_free_cells_only() {
+        let (mut l, _) = laid(15);
+        l.hide("tool:vault");
+        let (b, _) = l.arrange(&hub(), 15, true);
+        let p = l.plan_from_tray(&b, 15, "tool:vault", 0, 0, 0).unwrap();
+        assert_eq!(p.kind, DropKind::Blocked, "no swapping from the tray");
+        assert!(!l.place("tool:vault", &p) && l.is_hidden("tool:vault"));
+        // into another section, at the far right: kept inside the columns
+        let p = l.plan_from_tray(&b, 15, "tool:vault", 1, 40, 0).unwrap();
+        assert_eq!((p.c, p.kind.clone()), (13, DropKind::Move));
+        assert!(l.place("tool:vault", &p) && !l.is_hidden("tool:vault"));
+        assert_eq!((l.items["tool:vault"].s.as_str(), l.items["tool:vault"].c), ("chars", Some(13)));
+        // past the last row of a fixed section
+        l.hide("tool:vault");
+        l.sections[1].rows = Some(1);
+        let (b, _) = l.arrange(&hub(), 15, true);
+        assert_eq!(l.plan_from_tray(&b, 15, "tool:vault", 1, 13, 0).unwrap().kind, DropKind::Blocked);
+        // Fit makes room for something wider than what's placed
+        l.columns = Columns::Fit;
+        assert_eq!(l.grid_for(2504.0, false, 14).cols, 14);
+    }
+
+    #[test]
+    fn placing_from_the_menu_takes_the_first_free_cell() {
+        let (mut l, _) = laid(15);
+        l.hide("tool:collection");
+        l.hide("char:1");
+        assert!(l.place_first_free(&hub(), 15, "tool:collection"));
+        assert_eq!((l.items["tool:collection"].c, l.items["tool:collection"].r), (Some(0), Some(0)));
+        assert!(!l.place_first_free(&hub(), 15, "tool:collection"), "already on the hub");
+        // its own section is full (one row, taken): the first section with room instead
+        l.sections[1].rows = Some(1);
+        l.items.get_mut("char:2").unwrap().c = Some(0);
+        l.items.get_mut(ADD_CHAR).unwrap().c = Some(2);
+        assert!(l.place_first_free(&hub(), 4, "char:1"));
+        assert_eq!(l.items["char:1"].s, "tools");
+        // nowhere has room: its own section grows
+        l.hide("char:1");
+        l.items.get_mut("char:1").unwrap().s = "chars".into();
+        for s in &mut l.sections {
+            s.rows = Some(1);
+        }
+        l.items.get_mut("link:1").unwrap().c = Some(0);
+        assert!(l.place_first_free(&hub(), 4, "char:1"));
+        assert_eq!((l.items["char:1"].s.as_str(), l.items["char:1"].r), ("chars", Some(1)));
+    }
+
+    #[test]
     fn saved_layout_round_trips() {
         let (l, _) = laid(15);
         let json = serde_json::to_value(&l).unwrap();
         let back: Layout = serde_json::from_value(json).unwrap();
         assert_eq!(back, l);
         let old: Layout = serde_json::from_str(r#"{"sections":[{"id":"x","name":"X"}]}"#).unwrap();
-        assert_eq!((old.version, old.locked, old.sections[0].rows), (1, false, None));
+        assert_eq!((old.version, old.locked, old.sections[0].rows, old.hidden.len()), (1, false, None, 0));
     }
 }

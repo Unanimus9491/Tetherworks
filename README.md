@@ -30,7 +30,10 @@ Tetherworks is a set of tools behind a home screen. The hub shows a tile per too
 coming later, **Planetary Interaction** and **Fleet Planner**. Below the tiles are your EVE characters, which every tool
 shares. Click a tile to open the tool.
 
-Tetherworks reopens the tool you used last. To get back to the hub, click **⌂ Tetherworks** at the top left,
+Right-click anything on the hub to edit it (its size, and a link's details) or hide it. Hidden items wait in the
+**Hidden items** tray at the bottom of the window: drag one back onto the hub, or use **Hub › Hidden items**.
+
+Tetherworks reopens the tool you used last, unless you tick **Preferences › Always open the hub on start**. To get back to the hub, click **⌂ Tetherworks** at the top left,
 press **Ctrl+H**, use **File › Home**, or press the mouse back button (inside an open group it leaves the
 group first). Each tool has its own menu after *File*, *Characters* and *Help*, e.g. **Blueprint Collection ›
 Export collection to CSV…**.
@@ -102,7 +105,8 @@ you don't count as part of the set.
 
 ## Syncing from EVE
 **Characters › Log in with EVE** (or the button at the top right) opens EVE's official login page
-in your browser. Pick a character and approve access. The tracker only asks to read blueprints.
+in your browser. Pick a character and approve access. Tetherworks
+only reads: blueprints, industry jobs, skills, implants, PI colonies, wallet and assets.
 After that it fills in your collection automatically: on start-up, and whenever you click **Sync**.
 Add more characters the same way and their blueprints are combined.
 
